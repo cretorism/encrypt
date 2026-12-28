@@ -26,7 +26,7 @@ Route::prefix('v1')->group(function () {
 
     // Admin Control Plane API (Sanctum + explicit admin:access ability + RBAC)
     Route::prefix('admin')
-        ->middleware(['auth:sanctum', 'abilities:admin:access'])
+        ->middleware(['auth:sanctum', 'active', 'abilities:admin:access'])
         ->group(function () {
             Route::post('/auth/logout', [AuthController::class, 'logout']);
             Route::get('/auth/me', [AuthController::class, 'me']);
@@ -79,7 +79,7 @@ Route::prefix('v1')->group(function () {
 
     // Developer CLI API (scoped Sanctum tokens — cannot access /admin/*)
     Route::prefix('dev')
-        ->middleware(['auth:sanctum'])
+        ->middleware(['auth:sanctum', 'active'])
         ->group(function () {
             Route::get('/projects', [DevReleaseController::class, 'projects'])
                 ->middleware('abilities:project:read');

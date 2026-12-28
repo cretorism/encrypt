@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,78 @@ import (
 	"encrypt-platform/client-runtime/internal/crypto"
 	"encrypt-platform/client-runtime/internal/spec"
 )
+
+const (
+	// MaxChunkSizeBytes caps declared per-chunk plaintext allocation size (64 MiB).
+	MaxChunkSizeBytes = 64 << 20
+)
+
+// ExtractLimits defines bounded decompression and archive extraction thresholds.
+type ExtractLimits struct {
+	MaxEncryptedPayloadBytes int64
+	MaxArchiveBytes          int64
+	MaxExpandedBytes         int64
+	MaxEntryCount            int
+	MaxFileCount             int
+	MaxFileBytes             int64
+	MaxPathLength            int
+	MaxPathDepth             int
+	AllowSymlinks            bool
+}
+
+// DefaultExtractLimits returns conservative defaults sized for a bounded RAM tmpfs.
+func DefaultExtractLimits() ExtractLimits {
+	return ExtractLimits{
+		MaxEncryptedPayloadBytes: 512 << 20, // 512 MiB
+		MaxArchiveBytes:          512 << 20, // 512 MiB
+		MaxExpandedBytes:         1 << 30,   // 1 GiB (further clamped to tmpfs size by caller)
+		MaxEntryCount:            50000,
+		MaxFileCount:             40000,
+		MaxFileBytes:             64 << 20, // 64 MiB per file
+		MaxPathLength:            512,
+		MaxPathDepth:             32,
+		AllowSymlinks:            false,
+	}
+}
+
+func validateExtractLimits(limits ExtractLimits) (ExtractLimits, error) {
+	defaults := DefaultExtractLimits()
+	if limits.MaxEncryptedPayloadBytes < 0 ||
+		limits.MaxArchiveBytes < 0 ||
+		limits.MaxExpandedBytes < 0 ||
+		limits.MaxEntryCount < 0 ||
+		limits.MaxFileCount < 0 ||
+		limits.MaxFileBytes < 0 ||
+		limits.MaxPathLength < 0 ||
+		limits.MaxPathDepth < 0 {
+		return ExtractLimits{}, errors.New("extraction limits must be non-negative")
+	}
+	if limits.MaxEncryptedPayloadBytes == 0 {
+		limits.MaxEncryptedPayloadBytes = defaults.MaxEncryptedPayloadBytes
+	}
+	if limits.MaxArchiveBytes == 0 {
+		limits.MaxArchiveBytes = defaults.MaxArchiveBytes
+	}
+	if limits.MaxExpandedBytes == 0 {
+		limits.MaxExpandedBytes = defaults.MaxExpandedBytes
+	}
+	if limits.MaxEntryCount == 0 {
+		limits.MaxEntryCount = defaults.MaxEntryCount
+	}
+	if limits.MaxFileCount == 0 {
+		limits.MaxFileCount = defaults.MaxFileCount
+	}
+	if limits.MaxFileBytes == 0 {
+		limits.MaxFileBytes = defaults.MaxFileBytes
+	}
+	if limits.MaxPathLength == 0 {
+		limits.MaxPathLength = defaults.MaxPathLength
+	}
+	if limits.MaxPathDepth == 0 {
+		limits.MaxPathDepth = defaults.MaxPathDepth
+	}
+	return limits, nil
+}
 
 type Header struct {
 	SpecVersion   uint32
@@ -70,8 +143,8 @@ func DecodeHeader(buf [spec.FixedHeaderSize]byte) (Header, error) {
 	if h.PayloadOffset != expectedOffset {
 		return Header{}, errors.New("header payload offset mismatch")
 	}
-	if h.TotalChunks == 0 {
-		return Header{}, errors.New("header total_chunks must be >= 1")
+	if h.TotalChunks == 0 || h.TotalChunks > math.MaxUint32 {
+		return Header{}, errors.New("header total_chunks must be between 1 and uint32 max")
 	}
 	for i := 48; i < spec.FixedHeaderSize; i++ {
 		if buf[i] != 0 {
@@ -175,11 +248,33 @@ func OpenAndVerify(artifactPath string, trust *spec.TrustBundle) (*ParsedArtifac
 	}, nil
 }
 
-// DecryptAndExtract decrypts AES-256-GCM chunks using dek32 (verifying 37-byte AAD),
-// checks the compressed archive SHA-256 digest, and safely extracts into destDir (tmpfs).
+// DecryptAndExtract decrypts AES-256-GCM chunks using default extraction limits.
 func DecryptAndExtract(parsed *ParsedArtifact, dek32 []byte, destDir string) error {
+	return DecryptAndExtractWithLimits(parsed, dek32, destDir, DefaultExtractLimits())
+}
+
+// DecryptAndExtractWithLimits decrypts AES-256-GCM chunks using dek32 (verifying 37-byte AAD),
+// checks payload/archive size caps and SHA-256 digests, and safely extracts into destDir (tmpfs).
+func DecryptAndExtractWithLimits(parsed *ParsedArtifact, dek32 []byte, destDir string, limits ExtractLimits) error {
+	limits, err := validateExtractLimits(limits)
+	if err != nil {
+		return err
+	}
 	if len(dek32) != 32 {
 		return errors.New("DEK must be 32 bytes")
+	}
+	if parsed.Header.PayloadLen > uint64(limits.MaxEncryptedPayloadBytes) {
+		return fmt.Errorf("encrypted payload size %d exceeds limit %d", parsed.Header.PayloadLen, limits.MaxEncryptedPayloadBytes)
+	}
+	if parsed.Header.PayloadOffset > math.MaxInt64 {
+		return errors.New("artifact payload offset overflows int64")
+	}
+	if parsed.Header.TotalChunks == 0 || parsed.Header.TotalChunks > math.MaxUint32 {
+		return errors.New("artifact total_chunks out of supported range")
+	}
+	chunkSize := parsed.Manifest.Encryption.ChunkSizeBytes
+	if chunkSize <= 0 || chunkSize > MaxChunkSizeBytes {
+		return fmt.Errorf("invalid manifest chunk_size_bytes: %d", chunkSize)
 	}
 	releaseIDBytes, err := crypto.ParseUUIDBytes(parsed.Manifest.ReleaseID)
 	if err != nil {
@@ -228,20 +323,34 @@ func DecryptAndExtract(parsed *ParsedArtifact, dek32 []byte, destDir string) err
 	ctHasher := sha256.New()
 	mw := io.MultiWriter(tmpArchive, archiveHasher)
 	var lenBuf [4]byte
+	var remainingPayload = parsed.Header.PayloadLen
+	var totalArchiveBytes int64
 
 	for i := uint64(0); i < parsed.Header.TotalChunks; i++ {
+		if remainingPayload < 4 {
+			return fmt.Errorf("encrypted payload truncated before chunk %d length", i)
+		}
 		if _, err := io.ReadFull(f, lenBuf[:]); err != nil {
 			return fmt.Errorf("failed reading chunk %d length: %w", i, err)
 		}
+		remainingPayload -= 4
+
 		plainLen := binary.BigEndian.Uint32(lenBuf[:])
-		if plainLen == 0 || int(plainLen) > parsed.Manifest.Encryption.ChunkSizeBytes {
+		if plainLen == 0 || uint64(plainLen) > uint64(chunkSize) {
 			return fmt.Errorf("invalid chunk %d length: %d", i, plainLen)
 		}
-		ctLen := int(plainLen) + gcm.Overhead()
-		ctBuf := make([]byte, ctLen)
+		if int64(plainLen) > limits.MaxArchiveBytes-totalArchiveBytes {
+			return fmt.Errorf("decrypted archive exceeds MaxArchiveBytes limit (%d)", limits.MaxArchiveBytes)
+		}
+		ctLen64 := uint64(plainLen) + uint64(gcm.Overhead())
+		if ctLen64 > remainingPayload || ctLen64 > uint64(math.MaxInt32) {
+			return fmt.Errorf("chunk %d ciphertext length %d exceeds remaining payload", i, ctLen64)
+		}
+		ctBuf := make([]byte, int(ctLen64))
 		if _, err := io.ReadFull(f, ctBuf); err != nil {
 			return fmt.Errorf("failed reading chunk %d ciphertext: %w", i, err)
 		}
+		remainingPayload -= ctLen64
 		ctHasher.Write(lenBuf[:])
 		ctHasher.Write(ctBuf)
 
@@ -257,7 +366,11 @@ func DecryptAndExtract(parsed *ParsedArtifact, dek32 []byte, destDir string) err
 			crypto.Zero(plain)
 			return err
 		}
+		totalArchiveBytes += int64(len(plain))
 		crypto.Zero(plain)
+	}
+	if remainingPayload != 0 {
+		return errors.New("unexpected trailing bytes in encrypted payload")
 	}
 
 	if parsed.Manifest.Payload.CiphertextSHA256Hex != "" {
@@ -272,12 +385,22 @@ func DecryptAndExtract(parsed *ParsedArtifact, dek32 []byte, destDir string) err
 	if _, err := tmpArchive.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	return ExtractSafeTarGz(tmpArchive, destDir)
+	return ExtractSafeTarGzWithLimits(tmpArchive, destDir, limits)
 }
 
-// ExtractSafeTarGz extracts a tar.gz stream strictly inside destDir,
-// blocking absolute paths, `..` traversal, escaping symlinks, and device nodes.
+// ExtractSafeTarGz extracts a tar.gz stream strictly inside destDir using DefaultExtractLimits.
 func ExtractSafeTarGz(r io.Reader, destDir string) error {
+	return ExtractSafeTarGzWithLimits(r, destDir, DefaultExtractLimits())
+}
+
+// ExtractSafeTarGzWithLimits extracts a tar.gz stream strictly inside destDir while enforcing
+// archive size, expanded size, per-file size, entry/file counts, path length/depth, duplicate
+// path rejection, symlink/hardlink policy, and cleanup of partial extraction on error.
+func ExtractSafeTarGzWithLimits(r io.Reader, destDir string, limits ExtractLimits) (retErr error) {
+	limits, err := validateExtractLimits(limits)
+	if err != nil {
+		return err
+	}
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
 		return err
@@ -285,32 +408,81 @@ func ExtractSafeTarGz(r io.Reader, destDir string) error {
 	if err := os.MkdirAll(absDest, 0700); err != nil {
 		return err
 	}
+	// Clean up any partially extracted contents inside absDest on error
+	// (without removing absDest itself, which may be a mounted tmpfs).
+	defer func() {
+		if retErr != nil {
+			_ = clearDirectoryContents(absDest)
+		}
+	}()
 	destPrefix := absDest + string(filepath.Separator)
 
-	gzr, err := gzip.NewReader(r)
+	limitedCompressed := &io.LimitedReader{R: r, N: limits.MaxArchiveBytes + 1}
+	gzr, err := gzip.NewReader(limitedCompressed)
 	if err != nil {
+		if limitedCompressed.N <= 0 {
+			return fmt.Errorf("compressed archive exceeds MaxArchiveBytes limit (%d)", limits.MaxArchiveBytes)
+		}
 		return err
 	}
 	defer func() { _ = gzr.Close() }()
 
 	tr := tar.NewReader(gzr)
+	seen := make(map[string]struct{})
+	var entryCount int
+	var fileCount int
+	var totalExpanded int64
+
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if limitedCompressed.N <= 0 {
+				return fmt.Errorf("compressed archive exceeds MaxArchiveBytes limit (%d)", limits.MaxArchiveBytes)
+			}
 			break
 		}
 		if err != nil {
+			if limitedCompressed.N <= 0 {
+				return fmt.Errorf("compressed archive exceeds MaxArchiveBytes limit (%d)", limits.MaxArchiveBytes)
+			}
 			return err
 		}
 
+		entryCount++
+		if entryCount > limits.MaxEntryCount {
+			return fmt.Errorf("archive entry count exceeds limit (%d)", limits.MaxEntryCount)
+		}
+		if err := validateTarEntryName(hdr.Name, limits.MaxPathLength); err != nil {
+			return err
+		}
 		cleanName := filepath.Clean(filepath.FromSlash(hdr.Name))
+		if len(cleanName) > limits.MaxPathLength {
+			return fmt.Errorf("archive entry path exceeds MaxPathLength (%d): %s", limits.MaxPathLength, hdr.Name)
+		}
 		if filepath.IsAbs(cleanName) || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("unsafe archive entry path rejected: %s", hdr.Name)
 		}
+		if cleanName == "." {
+			if hdr.Typeflag == tar.TypeDir {
+				continue
+			}
+			return fmt.Errorf("invalid non-directory root archive entry: %s", hdr.Name)
+		}
+		depth := strings.Count(cleanName, string(filepath.Separator)) + 1
+		if depth > limits.MaxPathDepth {
+			return fmt.Errorf("archive entry depth %d exceeds MaxPathDepth (%d): %s", depth, limits.MaxPathDepth, hdr.Name)
+		}
+		if _, dup := seen[cleanName]; dup {
+			return fmt.Errorf("duplicate archive entry path rejected: %s", cleanName)
+		}
+		seen[cleanName] = struct{}{}
 
 		targetPath := filepath.Join(absDest, cleanName)
-		if !strings.HasPrefix(targetPath, destPrefix) && targetPath != absDest {
+		if !strings.HasPrefix(targetPath, destPrefix) {
 			return fmt.Errorf("archive entry escapes destination root: %s", hdr.Name)
+		}
+		if err := ensureNoSymlinkParents(absDest, targetPath); err != nil {
+			return err
 		}
 
 		switch hdr.Typeflag {
@@ -319,18 +491,39 @@ func ExtractSafeTarGz(r io.Reader, destDir string) error {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
+			fileCount++
+			if fileCount > limits.MaxFileCount {
+				return fmt.Errorf("archive file count exceeds limit (%d)", limits.MaxFileCount)
+			}
+			if hdr.Size < 0 {
+				return fmt.Errorf("negative file size rejected for %s", hdr.Name)
+			}
+			if hdr.Size > limits.MaxFileBytes {
+				return fmt.Errorf("file %s size %d exceeds MaxFileBytes (%d)", hdr.Name, hdr.Size, limits.MaxFileBytes)
+			}
+			if hdr.Size > limits.MaxExpandedBytes-totalExpanded {
+				return fmt.Errorf("expanded archive size exceeds MaxExpandedBytes (%d)", limits.MaxExpandedBytes)
+			}
 			if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
+				return err
+			}
+			if err := ensureNoSymlinkParents(absDest, targetPath); err != nil {
 				return err
 			}
 			mode := os.FileMode(hdr.Mode) & 0755
 			if mode == 0 {
 				mode = 0644
 			}
-			out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(out, tr)
+			remainingAllowed := limits.MaxExpandedBytes - totalExpanded
+			maxRead := limits.MaxFileBytes
+			if remainingAllowed < maxRead {
+				maxRead = remainingAllowed
+			}
+			written, copyErr := io.Copy(out, io.LimitReader(tr, maxRead+1))
 			closeErr := out.Close()
 			if copyErr != nil {
 				return copyErr
@@ -338,15 +531,29 @@ func ExtractSafeTarGz(r io.Reader, destDir string) error {
 			if closeErr != nil {
 				return closeErr
 			}
+			if written > maxRead || written != hdr.Size {
+				return fmt.Errorf("file %s expanded size mismatch or limit exceeded (wrote %d, header %d)", hdr.Name, written, hdr.Size)
+			}
+			totalExpanded += written
+		case tar.TypeLink:
+			return fmt.Errorf("hardlink archive entry rejected: %s -> %s", hdr.Name, hdr.Linkname)
 		case tar.TypeSymlink:
-			linkDest := filepath.Clean(filepath.Join(filepath.Dir(targetPath), hdr.Linkname))
-			if filepath.IsAbs(hdr.Linkname) || (!strings.HasPrefix(linkDest, destPrefix) && linkDest != absDest) {
+			if !limits.AllowSymlinks {
+				return fmt.Errorf("symlink archive entry rejected by policy: %s -> %s", hdr.Name, hdr.Linkname)
+			}
+			if err := validateTarEntryName(hdr.Linkname, limits.MaxPathLength); err != nil {
+				return fmt.Errorf("unsafe symlink target rejected: %w", err)
+			}
+			if filepath.IsAbs(hdr.Linkname) {
+				return fmt.Errorf("absolute symlink target rejected: %s -> %s", hdr.Name, hdr.Linkname)
+			}
+			linkDest := filepath.Clean(filepath.Join(filepath.Dir(targetPath), filepath.FromSlash(hdr.Linkname)))
+			if !strings.HasPrefix(linkDest, destPrefix) && linkDest != absDest {
 				return fmt.Errorf("unsafe symlink target rejected: %s -> %s", hdr.Name, hdr.Linkname)
 			}
 			if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
 				return err
 			}
-			_ = os.Remove(targetPath)
 			if err := os.Symlink(hdr.Linkname, targetPath); err != nil {
 				return err
 			}
@@ -355,4 +562,65 @@ func ExtractSafeTarGz(r io.Reader, destDir string) error {
 		}
 	}
 	return nil
+}
+
+func validateTarEntryName(name string, maxLen int) error {
+	if name == "" {
+		return errors.New("empty archive entry path rejected")
+	}
+	if len(name) > maxLen {
+		return fmt.Errorf("archive entry path exceeds MaxPathLength (%d)", maxLen)
+	}
+	if strings.HasPrefix(name, "/") {
+		return fmt.Errorf("absolute archive entry path rejected: %s", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '\\' || c < 0x20 || c == 0x7f {
+			return fmt.Errorf("unsafe character in archive entry path rejected: %q", name)
+		}
+	}
+	return nil
+}
+
+func ensureNoSymlinkParents(absDest, targetPath string) error {
+	rel, err := filepath.Rel(absDest, filepath.Dir(targetPath))
+	if err != nil {
+		return err
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := absDest
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing extraction through symlink parent directory: %s", cur)
+		}
+	}
+	return nil
+}
+
+func clearDirectoryContents(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, entry := range entries {
+		if rmErr := os.RemoveAll(filepath.Join(dir, entry.Name())); rmErr != nil && firstErr == nil {
+			firstErr = rmErr
+		}
+	}
+	return firstErr
 }

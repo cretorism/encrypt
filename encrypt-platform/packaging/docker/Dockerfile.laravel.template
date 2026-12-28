@@ -25,9 +25,26 @@ RUN apk add --no-cache \
       pdo_sqlite \
       zip
 
+# Dedicated unprivileged runtime identity matching client-runtime default (10001:10001).
+ARG ENCRYPT_UID=10001
+ARG ENCRYPT_GID=10001
+RUN addgroup -g ${ENCRYPT_GID} -S encryptapp \
+    && adduser -u ${ENCRYPT_UID} -G encryptapp -S -D -H -s /sbin/nologin encryptapp \
+    && mkdir -p /var/www/app/bootstrap/cache \
+                /var/www/app/storage/app \
+                /var/www/app/storage/logs \
+                /var/www/app/storage/framework/cache \
+                /var/www/app/storage/framework/sessions \
+                /var/www/app/storage/framework/views \
+                /run/nginx /run/php-fpm /var/log/nginx \
+    && chown -R ${ENCRYPT_UID}:${ENCRYPT_GID} /var/www/app /run/nginx /run/php-fpm /var/log/nginx
+
 WORKDIR /var/www/app
 EXPOSE 8080
 
-# Stage 5 supplies minimal nginx/php-fpm configs listening on 8080 inside the container,
-# mapped exclusively to 127.0.0.1:18080 on the host.
+# Configure nginx/php-fpm to listen on unprivileged ports (8080 / 127.0.0.1:9000)
+# and run without requiring root privileges or capabilities.
+USER ${ENCRYPT_UID}:${ENCRYPT_GID}
+
+# Runtime maps container port 8080 exclusively to loopback (e.g. 127.0.0.1:18080).
 CMD ["supervisord", "-c", "/etc/encrypt-runtime/supervisord.conf"]

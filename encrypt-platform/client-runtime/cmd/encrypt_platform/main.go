@@ -46,9 +46,9 @@ func main() {
 	case "activate":
 		code, err = cmdActivate(os.Args[2:])
 	case "open":
-		code, err = cmdOpen(os.Args[2:], false)
+		code, err = cmdOpen(os.Args[2:])
 	case "daemon":
-		code, err = cmdOpen(os.Args[2:], true)
+		code, err = cmdOpen(os.Args[2:])
 	case "status":
 		code, err = cmdStatus(os.Args[2:])
 	case "renew":
@@ -75,17 +75,17 @@ func printUsage() {
 	fmt.Println(`Encrypt Platform Client Runtime (` + runtimeVersion + `)
 
 Usage:
-  encrypt_platform install [--server <url>]             Create isolated dirs, config & device identity
-  encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>  Fetch & verify Control Plane trust bundle
-  encrypt_platform trust --server <url> --pin-key <base64>              Verify using pinned Ed25519 public key
-  encrypt_platform trust --server <url> --dev-insecure-tofu             DEV ONLY: unauthenticated first-use trust
-  encrypt_platform activate <file.secure> [--license]                   Enroll VPS & obtain initial 14-day signed lease
-  encrypt_platform open <file.secure>                                   Verify, lease, decrypt to tmpfs, launch at 127.0.0.1:18080
-  encrypt_platform daemon --artifact <file.secure>                      Supervise app, renew lease & send heartbeats
-  encrypt_platform status [--slug <slug>] [--health-path </up>]         Show active lease & local healthcheck status
-  encrypt_platform renew <file.secure>                                  Force immediate 14-day lease renewal
-  encrypt_platform stop --slug <slug>                                   Stop container & wipe RAM tmpfs (keeps data)
-  encrypt_platform uninstall                                            Remove config/dirs (preserves persistent data)`)
+  encrypt_platform install [--server <url>]                               Create isolated dirs, config & device identity
+  encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>    Fetch & verify Control Plane trust bundle
+  encrypt_platform trust --server <url> --pin-key <base64>                Verify using pinned Ed25519 public key
+  encrypt_platform trust --server <url> --dev-insecure-tofu               DEV ONLY: unauthenticated first-use trust
+  encrypt_platform activate <file.secure> [--license]                     Enroll VPS & obtain initial 14-day signed lease
+  encrypt_platform open <file.secure> [--listen <127.0.0.1:port>]         Verify, lease, decrypt to tmpfs, run & supervise (mandatory)
+  encrypt_platform daemon --artifact <file.secure> [--listen <addr>]      Alias for supervised open (systemd ExecStart)
+  encrypt_platform status [--slug <slug>] [--health-path </up>]           Show active lease & local healthcheck status
+  encrypt_platform renew <file.secure>                                    Force immediate 14-day lease renewal
+  encrypt_platform stop --slug <slug>                                     Stop container, verify & wipe RAM tmpfs (keeps data)
+  encrypt_platform uninstall                                              Remove config/dirs (preserves persistent data)`)
 }
 
 func cmdInstall(args []string) (int, error) {
@@ -106,6 +106,12 @@ func cmdInstall(args []string) (int, error) {
 	}
 	cfg.ListenAddr = *listenAddr
 
+	if err := runtime.ValidateContainerIdentity(cfg); err != nil {
+		return spec.ExitGeneral, err
+	}
+	if err := runtime.ValidateDockerIsolationPaths(cfg, false); err != nil {
+		return spec.ExitGeneral, err
+	}
 	// Pre-flight check: refuse non-loopback or occupied port; never touch existing Docker.
 	if err := runtime.CheckPortAvailable(cfg.ListenAddr); err != nil {
 		return spec.ExitPortConflict, err
@@ -120,6 +126,7 @@ func cmdInstall(args []string) (int, error) {
 		cfg.StateDir,
 		cfg.ArtifactDir,
 		cfg.DockerDataRoot,
+		cfg.DockerConfigDir,
 	} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return spec.ExitGeneral, fmt.Errorf("failed creating %s: %w", dir, err)
@@ -143,8 +150,11 @@ func cmdInstall(args []string) (int, error) {
 	}
 	fmt.Printf("Fingerprint : %s\n", id.Fingerprint())
 	fmt.Printf("Config      : %s (listen %s)\n", *cfgPath, cfg.ListenAddr)
+	if swaps, err := runtime.DetectActiveSwap(); err == nil && len(swaps) > 0 && !runtime.SupportsTmpfsNoSwap() {
+		fmt.Fprintf(os.Stderr, "warning: active swap detected (%s) and kernel lacks tmpfs noswap (<6.4); plaintext tmpfs pages could swap under memory pressure\n", strings.Join(swaps, ", "))
+	}
 	fmt.Println("Pre-flight OK: existing system Docker daemon and services were NOT modified.")
-	fmt.Println("Next: run `encrypt_platform trust --server <url>` and start isolated dockerd on " + cfg.DockerSocket)
+	fmt.Println("Next: run `encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>` and start isolated dockerd on " + cfg.DockerSocket)
 	return spec.ExitOK, nil
 }
 
@@ -286,11 +296,17 @@ func cmdActivate(args []string) (int, error) {
 	return spec.ExitOK, nil
 }
 
-func cmdOpen(args []string, daemonMode bool) (int, error) {
+// cmdOpen enforces mandatory licensing supervision for both `open` and `daemon`.
+// It acquires an exclusive per-deployment lock, validates artifact/trust/lease,
+// decrypts to bounded RAM tmpfs, starts the hardened non-root container against
+// the isolated Docker daemon, and stays running to enforce heartbeats, renewals,
+// expiry, revocation, and fail-closed shutdown.
+func cmdOpen(args []string) (int, error) {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Config file path")
 	artifactFlag := fs.String("artifact", "", "Path to .secure artifact")
 	licenseKey := fs.String("license", "", "Optional license key for first-time activation")
+	listenOverride := fs.String("listen", "", "Optional per-deployment loopback listen address (e.g. 127.0.0.1:18081)")
 	if err := fs.Parse(args); err != nil {
 		return spec.ExitUsage, err
 	}
@@ -307,6 +323,16 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 	if err != nil {
 		return spec.ExitGeneral, err
 	}
+	if *listenOverride != "" {
+		cfg.ListenAddr = *listenOverride
+	}
+	if err := runtime.ValidateContainerIdentity(cfg); err != nil {
+		return spec.ExitGeneral, err
+	}
+	if err := runtime.ValidateDockerIsolationPaths(cfg, true); err != nil {
+		return spec.ExitRuntimeMissing, err
+	}
+
 	trustEnv, err := licensing.LoadTrustBundle(cfg.TrustPath)
 	if err != nil {
 		return spec.ExitSignatureInvalid, errors.New("missing trust bundle; run `encrypt_platform trust --server <url>` first")
@@ -319,6 +345,13 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 	if err := runtime.ValidateSlug(slug); err != nil {
 		return spec.ExitArtifactInvalid, err
 	}
+
+	// Prevent concurrent supervisors for the same deployment slug.
+	supLock, err := runtime.AcquireSupervisorLock(cfg, slug)
+	if err != nil {
+		return spec.ExitGeneral, err
+	}
+	defer func() { _ = supLock.Release() }()
 
 	id, err := identity.Load(cfg.IdentityDir)
 	if err != nil {
@@ -358,7 +391,9 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 		if err := licensing.VerifySignedLease(leaseResp, &trustEnv.Bundle); err != nil {
 			return spec.ExitSignatureInvalid, err
 		}
-		_ = licensing.SaveJSONAtomic(leasePath, leaseResp, 0600)
+		if err := licensing.SaveJSONAtomic(leasePath, leaseResp, 0600); err != nil {
+			return spec.ExitGeneral, err
+		}
 	} else {
 		if err := licensing.VerifySignedLease(leaseResp, &trustEnv.Bundle); err != nil {
 			return spec.ExitSignatureInvalid, err
@@ -372,7 +407,9 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 				return spec.ExitSignatureInvalid, err
 			}
 			leaseResp = renewed
-			_ = licensing.SaveJSONAtomic(leasePath, leaseResp, 0600)
+			if err := licensing.SaveJSONAtomic(leasePath, leaseResp, 0600); err != nil {
+				return spec.ExitGeneral, err
+			}
 		}
 	}
 
@@ -392,6 +429,13 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 		return spec.ExitLicenseDenied, fmt.Errorf("failed to unwrap release DEK: %w", err)
 	}
 
+	// Recover cleanly from any stale prior container/mount before starting fresh.
+	appDir := runtime.AppTmpfsPath(cfg, slug)
+	if err := runtime.ShutdownDeployment(cfg, slug); err != nil {
+		crypto.Zero(dek)
+		return spec.ExitRuntimeMissing, fmt.Errorf("pre-start cleanup failed (refusing launch): %w", err)
+	}
+
 	if err := runtime.CheckPortAvailable(cfg.ListenAddr); err != nil {
 		crypto.Zero(dek)
 		return spec.ExitPortConflict, err
@@ -405,25 +449,49 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 	if tmpfsSize <= 0 || tmpfsSize > cfg.MaxTmpfsMB {
 		tmpfsSize = cfg.MaxTmpfsMB
 	}
-	appDir := runtime.AppTmpfsPath(cfg, slug)
-	if err := runtime.MountTmpfs(appDir, tmpfsSize); err != nil {
+	mountRes, err := runtime.MountTmpfsWithOptions(appDir, runtime.TmpfsMountOptions{
+		SizeMB:        tmpfsSize,
+		UID:           cfg.ContainerUID,
+		GID:           cfg.ContainerGID,
+		MinFreeMB:     cfg.MinAvailableMemoryMB,
+		RequireNoSwap: cfg.RequireNoSwap,
+	})
+	if err != nil {
 		crypto.Zero(dek)
 		return spec.ExitRuntimeMissing, err
 	}
+	for _, w := range mountRes.Warnings {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+	}
 
-	decryptErr := artifact.DecryptAndExtract(parsed, dek, appDir)
+	limits := artifact.DefaultExtractLimits()
+	tmpfsBytes := int64(tmpfsSize) * 1024 * 1024
+	if tmpfsBytes > 0 && tmpfsBytes < limits.MaxExpandedBytes {
+		limits.MaxExpandedBytes = tmpfsBytes
+	}
+	decryptErr := artifact.DecryptAndExtractWithLimits(parsed, dek, appDir, limits)
 	crypto.Zero(dek) // Zero plaintext DEK immediately after extraction!
 	if decryptErr != nil {
-		_ = runtime.UnmountAndWipe(appDir)
+		if cleanupErr := runtime.UnmountAndWipe(appDir); cleanupErr != nil {
+			return spec.ExitArtifactInvalid, fmt.Errorf("extraction failed (%v) AND tmpfs cleanup failed (%v)", decryptErr, cleanupErr)
+		}
 		return spec.ExitArtifactInvalid, decryptErr
+	}
+	if err := runtime.ChownTreeForContainer(appDir, cfg.ContainerUID, cfg.ContainerGID); err != nil {
+		_ = runtime.UnmountAndWipe(appDir)
+		return spec.ExitGeneral, fmt.Errorf("failed setting non-root ownership on decrypted payload: %w", err)
 	}
 
 	if _, err := runtime.WriteIsolatedCompose(cfg, slug, cfg.ListenAddr); err != nil {
-		_ = runtime.UnmountAndWipe(appDir)
+		if cleanupErr := runtime.UnmountAndWipe(appDir); cleanupErr != nil {
+			return spec.ExitGeneral, fmt.Errorf("compose generation failed (%v) AND tmpfs cleanup failed (%v)", err, cleanupErr)
+		}
 		return spec.ExitGeneral, err
 	}
 	if err := runtime.StartContainer(cfg, slug); err != nil {
-		_ = runtime.UnmountAndWipe(appDir)
+		if cleanupErr := runtime.ShutdownDeployment(cfg, slug); cleanupErr != nil {
+			return spec.ExitRuntimeMissing, fmt.Errorf("container start failed (%v) AND cleanup failed (%v)", err, cleanupErr)
+		}
 		return spec.ExitRuntimeMissing, err
 	}
 
@@ -436,12 +504,9 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 		HighWaterUnix:  now.Unix(),
 	}, 0600)
 
-	fmt.Printf("Started %s (%s) on http://%s\n", slug, parsed.Manifest.ReleaseVersion, cfg.ListenAddr)
-	fmt.Printf("Decrypted code is mounted read-only from RAM tmpfs (%d MB).\n", tmpfsSize)
-
-	if !daemonMode {
-		return spec.ExitOK, nil
-	}
+	fmt.Printf("Started %s (%s) on http://%s (non-root %d:%d, supervised)\n", slug, parsed.Manifest.ReleaseVersion, cfg.ListenAddr, cfg.ContainerUID, cfg.ContainerGID)
+	fmt.Printf("Decrypted code is mounted read-only from RAM tmpfs (%d MB, noswap=%t).\n", tmpfsSize, mountRes.NoSwapEnabled)
+	fmt.Println("Licensing supervision is active. Press Ctrl+C or send SIGTERM to stop and wipe tmpfs.")
 
 	return superviseLoop(cfg, client, id, parsed, leaseResp, leasePath, statePath, &trustEnv.Bundle)
 }
@@ -465,23 +530,62 @@ func superviseLoop(
 	defer renewTicker.Stop()
 
 	slug := parsed.Manifest.ProjectSlug
-	appDir := runtime.AppTmpfsPath(cfg, slug)
 
-	shutdownWipe := func(removeLease bool) {
-		_ = runtime.StopContainer(cfg, slug)
-		_ = runtime.UnmountAndWipe(appDir)
+	// Fail-closed shutdown: never silently ignore stop/unmount errors.
+	// On revocation/expiry, remove the local lease so a restart cannot reuse it,
+	// while keeping compose/tracking state if cleanup fails so stop can retry.
+	shutdownFailClosed := func(removeLease bool) error {
 		if removeLease {
-			_ = os.Remove(leasePath)
+			if rmErr := os.Remove(leasePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "warning: failed removing revoked/expired lease %s: %v\n", leasePath, rmErr)
+			}
+		}
+		if err := runtime.ShutdownDeployment(cfg, slug); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	enforceShutdown := func(reason string, removeLease bool, successCode int, reasonErr error) (int, error) {
+		fmt.Fprintf(os.Stderr, "%s — initiating fail-closed shutdown for %s.\n", reason, slug)
+		err := shutdownFailClosed(removeLease)
+		if err == nil {
+			return successCode, reasonErr
+		}
+		// Keep supervision active on revocation/expiry cleanup failure so we retry rather than abandoning a running container.
+		fmt.Fprintf(os.Stderr, "CRITICAL: fail-closed cleanup failed for %s: %v\n", slug, err)
+		fmt.Fprintf(os.Stderr, "State preserved for recovery. Retry with: encrypt_platform stop --slug %s\n", slug)
+		if !removeLease {
+			return spec.ExitGeneral, fmt.Errorf("shutdown cleanup incomplete for %s: %w", slug, err)
+		}
+		retryTicker := time.NewTicker(15 * time.Second)
+		defer retryTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return spec.ExitGeneral, fmt.Errorf("supervisor terminated while cleanup for %s remained incomplete: %w", slug, err)
+			case <-retryTicker.C:
+				if retryErr := runtime.ShutdownDeployment(cfg, slug); retryErr == nil {
+					fmt.Fprintf(os.Stderr, "Cleanup retry succeeded for %s.\n", slug)
+					return successCode, reasonErr
+				} else {
+					err = retryErr
+					fmt.Fprintf(os.Stderr, "CRITICAL: cleanup retry still failing for %s: %v\n", slug, retryErr)
+				}
+			}
 		}
 	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			shutdownWipe(false)
-			return spec.ExitOK, nil
+			return enforceShutdown("Received termination signal", false, spec.ExitOK, nil)
 
 		case <-hbTicker.C:
+			now := time.Now().UTC()
+			if vErr := licensing.CheckLeaseValidity(&leaseResp.Lease, now); vErr != nil {
+				return enforceShutdown("Lease expired beyond grace period", false, spec.ExitLicenseDenied, vErr)
+			}
 			state := "running"
 			errCode := ""
 			if err := runtime.CheckHealth(cfg.ListenAddr, parsed.Manifest.App.HealthcheckPath); err != nil {
@@ -498,9 +602,7 @@ func superviseLoop(
 				errCode,
 			)
 			if err == nil && hb.Action == "stop_revoke" {
-				fmt.Fprintln(os.Stderr, "License revoked by server. Stopping and wiping tmpfs.")
-				shutdownWipe(true)
-				return spec.ExitLicenseDenied, errors.New("revoked by licensing server")
+				return enforceShutdown("License revoked by server", true, spec.ExitLicenseDenied, errors.New("revoked by licensing server"))
 			}
 
 		case <-renewTicker.C:
@@ -510,12 +612,10 @@ func superviseLoop(
 				if err != nil {
 					var apiErr *licensing.APIError
 					if errors.As(err, &apiErr) && apiErr.IsRevoked() {
-						shutdownWipe(true)
-						return spec.ExitLicenseDenied, err
+						return enforceShutdown("License revoked during renewal", true, spec.ExitLicenseDenied, err)
 					}
 					if vErr := licensing.CheckLeaseValidity(&leaseResp.Lease, now); vErr != nil {
-						shutdownWipe(false)
-						return spec.ExitLicenseDenied, vErr
+						return enforceShutdown("Lease expired beyond grace period and renewal failed", false, spec.ExitLicenseDenied, vErr)
 					}
 					continue
 				}
@@ -530,6 +630,8 @@ func superviseLoop(
 						LastServerTime: renewed.ServerTime,
 						HighWaterUnix:  now.Unix(),
 					}, 0600)
+				} else if vErr := licensing.CheckLeaseValidity(&leaseResp.Lease, now); vErr != nil {
+					return enforceShutdown("Lease renewal signature invalid and current lease expired", false, spec.ExitSignatureInvalid, err)
 				}
 			}
 		}
@@ -580,7 +682,9 @@ func cmdRenew(args []string) (int, error) {
 	if err := licensing.VerifySignedLease(renewed, &trustEnv.Bundle); err != nil {
 		return spec.ExitSignatureInvalid, err
 	}
-	_ = licensing.SaveJSONAtomic(leasePath, renewed, 0600)
+	if err := licensing.SaveJSONAtomic(leasePath, renewed, 0600); err != nil {
+		return spec.ExitGeneral, err
+	}
 	fmt.Printf("Renewed lease for %s; expires %s\n", slug, renewed.Lease.ExpiresAt)
 	return spec.ExitOK, nil
 }
@@ -590,12 +694,16 @@ func cmdStatus(args []string) (int, error) {
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Config file path")
 	slug := fs.String("slug", "", "Project slug")
 	healthPath := fs.String("health-path", "/up", "Healthcheck path override")
+	listenOverride := fs.String("listen", "", "Optional loopback listen address override")
 	if err := fs.Parse(args); err != nil {
 		return spec.ExitUsage, err
 	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return spec.ExitGeneral, err
+	}
+	if *listenOverride != "" {
+		cfg.ListenAddr = *listenOverride
 	}
 	if *slug != "" {
 		leasePath := filepath.Join(cfg.LeaseDir, *slug+".lease.json")
@@ -629,13 +737,10 @@ func cmdStop(args []string) (int, error) {
 	if err != nil {
 		return spec.ExitGeneral, err
 	}
-	if err := runtime.StopContainer(cfg, *slug); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: %s\n", err)
+	if err := runtime.ShutdownDeployment(cfg, *slug); err != nil {
+		return spec.ExitGeneral, fmt.Errorf("failed stopping and cleaning up %s (state preserved for retry): %w", *slug, err)
 	}
-	if err := runtime.UnmountAndWipe(runtime.AppTmpfsPath(cfg, *slug)); err != nil {
-		return spec.ExitGeneral, err
-	}
-	fmt.Printf("Stopped %s and wiped RAM tmpfs. Persistent data at %s was preserved.\n", *slug, runtime.AppDataPath(cfg, *slug))
+	fmt.Printf("Stopped %s, verified container exit, and wiped RAM tmpfs. Persistent data at %s was preserved.\n", *slug, runtime.AppDataPath(cfg, *slug))
 	return spec.ExitOK, nil
 }
 
@@ -648,6 +753,18 @@ func cmdUninstall(args []string) (int, error) {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return spec.ExitGeneral, err
+	}
+	appsDir := filepath.Join(cfg.RunRoot, "apps")
+	if entries, readErr := os.ReadDir(appsDir); readErr == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			appDir := runtime.AppTmpfsPath(cfg, entry.Name())
+			if mounted, mErr := runtime.IsMounted(appDir); mErr != nil || mounted {
+				return spec.ExitGeneral, fmt.Errorf("refusing uninstall while %s may still be mounted (stop deployments first)", appDir)
+			}
+		}
 	}
 	_ = os.RemoveAll(cfg.RunRoot)
 	_ = os.RemoveAll(cfg.LeaseDir)

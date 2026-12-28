@@ -1,7 +1,12 @@
 <?php
 
 return [
-    // Key custody files MUST reside outside web root with 0400 permissions.
+    // Key custody files MUST reside outside web root as regular non-symlink files
+    // with owner-only permissions (0400 recommended; no group/world bits).
+    // When null, files must be owned by the running process UID or root (0).
+    'key_owner_uid' => env('ENCRYPT_KEY_OWNER_UID') !== null && env('ENCRYPT_KEY_OWNER_UID') !== ''
+        ? (int) env('ENCRYPT_KEY_OWNER_UID')
+        : null,
     'server_kek_id' => env('ENCRYPT_SERVER_KEK_ID', ''),
     'server_kek_private_key_path' => env('ENCRYPT_SERVER_KEK_PRIVATE_KEY_PATH', '/etc/encrypt-control-plane/keys/server_kek_x25519.key'),
 

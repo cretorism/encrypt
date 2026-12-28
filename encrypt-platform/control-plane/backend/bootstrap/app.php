@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Middleware\AssignRequestId;
+use App\Http\Middleware\EnsureActiveUser;
 use App\Http\Middleware\EnsureRole;
 use App\Support\ApiError;
 use Illuminate\Auth\AuthenticationException;
@@ -26,6 +27,7 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware) {
         $middleware->prepend(AssignRequestId::class);
         $middleware->alias([
+            'active' => EnsureActiveUser::class,
             'role' => EnsureRole::class,
             'abilities' => CheckAbilities::class,
             'ability' => CheckForAnyAbility::class,

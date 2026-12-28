@@ -49,7 +49,9 @@ class RuntimeLicensingTest extends TestCase
         $clientSeal = $crypto->generateX25519Keypair();
 
         file_put_contents($this->keyDir.'/kek.key', $serverKek['private_key_b64']);
+        chmod($this->keyDir.'/kek.key', 0400);
         file_put_contents($this->keyDir.'/lic.key', $licSign['private_key_b64']);
+        chmod($this->keyDir.'/lic.key', 0400);
 
         config([
             'encrypt.server_kek_id' => 'kek-test',

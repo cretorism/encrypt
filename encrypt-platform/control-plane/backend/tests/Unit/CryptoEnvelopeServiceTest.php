@@ -82,4 +82,101 @@ class CryptoEnvelopeServiceTest extends TestCase
         $this->assertTrue($service->matches(strtolower($key['plaintext']), $key['hash_sha256']));
         $this->assertFalse($service->matches('ENC-WRONG-KEY', $key['hash_sha256']));
     }
+
+    public function test_load_private_key_accepts_valid_0400_base64_and_raw_keys(): void
+    {
+        $crypto = new CryptoEnvelopeService;
+        $dir = sys_get_temp_dir().'/encp_keytest_'.bin2hex(random_bytes(8));
+        mkdir($dir, 0700, true);
+
+        try {
+            $rawKey = random_bytes(32);
+            $b64Path = $dir.'/b64.key';
+            $rawPath = $dir.'/raw.key';
+            file_put_contents($b64Path, base64_encode($rawKey)."\n");
+            chmod($b64Path, 0400);
+            file_put_contents($rawPath, $rawKey);
+            chmod($rawPath, 0400);
+
+            $this->assertSame($rawKey, $crypto->loadPrivateKey($b64Path, 32));
+            $this->assertSame($rawKey, $crypto->loadPrivateKey($rawPath, 32));
+        } finally {
+            foreach (glob($dir.'/*') ?: [] as $f) {
+                @unlink($f);
+            }
+            @rmdir($dir);
+        }
+    }
+
+    public function test_load_private_key_rejects_missing_symlink_dir_bad_perms_owner_and_length(): void
+    {
+        $crypto = new CryptoEnvelopeService;
+        $dir = sys_get_temp_dir().'/encp_keybad_'.bin2hex(random_bytes(8));
+        mkdir($dir, 0700, true);
+
+        try {
+            $secret = base64_encode(random_bytes(32));
+            $validFile = $dir.'/valid.key';
+            file_put_contents($validFile, $secret);
+            chmod($validFile, 0400);
+
+            // Missing file
+            $this->assertKeyLoadFails($crypto, $dir.'/missing.key', 32, 'does not exist');
+
+            // Symlink
+            $linkPath = $dir.'/link.key';
+            symlink($validFile, $linkPath);
+            $this->assertKeyLoadFails($crypto, $linkPath, 32, 'symlink');
+
+            // Directory
+            $this->assertKeyLoadFails($crypto, $dir, 32, 'regular file');
+
+            // Group-readable 0440
+            $perm440 = $dir.'/perm440.key';
+            file_put_contents($perm440, $secret);
+            chmod($perm440, 0440);
+            $this->assertKeyLoadFails($crypto, $perm440, 32, 'permissive');
+
+            // World-readable 0644
+            $perm644 = $dir.'/perm644.key';
+            file_put_contents($perm644, $secret);
+            chmod($perm644, 0644);
+            $this->assertKeyLoadFails($crypto, $perm644, 32, 'permissive');
+
+            // Mismatched owner UID policy
+            $this->assertKeyLoadFails($crypto, $validFile, 32, 'owner', 999999);
+
+            // Invalid key length — must NOT leak key content in error message
+            $badSecret = 'SUPER-SECRET-INVALID-KEY-MATERIAL';
+            $badLen = $dir.'/badlen.key';
+            file_put_contents($badLen, $badSecret);
+            chmod($badLen, 0400);
+            try {
+                $crypto->loadPrivateKey($badLen, 32);
+                $this->fail('Expected RuntimeException for invalid key length.');
+            } catch (RuntimeException $e) {
+                $this->assertStringNotContainsString($badSecret, $e->getMessage());
+            }
+        } finally {
+            foreach (glob($dir.'/*') ?: [] as $f) {
+                @unlink($f);
+            }
+            @rmdir($dir);
+        }
+    }
+
+    private function assertKeyLoadFails(
+        CryptoEnvelopeService $crypto,
+        string $path,
+        int $expectedLength,
+        string $expectedMessageSubstring,
+        ?int $ownerUid = null,
+    ): void {
+        try {
+            $crypto->loadPrivateKey($path, $expectedLength, $ownerUid);
+            $this->fail("Expected loadPrivateKey failure for {$path}");
+        } catch (RuntimeException $e) {
+            $this->assertStringContainsString($expectedMessageSubstring, $e->getMessage());
+        }
+    }
 }

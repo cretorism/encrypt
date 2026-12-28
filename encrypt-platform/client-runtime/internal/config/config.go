@@ -11,54 +11,74 @@ import (
 )
 
 const (
-	DefaultConfigPath   = "/etc/encrypt-platform/config.json"
-	DefaultTrustPath    = "/etc/encrypt-platform/trust.json"
-	DefaultIdentityDir  = "/etc/encrypt-platform/identity"
-	DefaultRunRoot      = "/run/encrypt-platform"
-	DefaultDataRoot     = "/var/lib/encrypt-platform/data"
-	DefaultLeaseDir     = "/var/lib/encrypt-platform/leases"
-	DefaultStateDir     = "/var/lib/encrypt-platform/state"
-	DefaultArtifactDir  = "/var/lib/encrypt-platform/artifacts"
-	DefaultDockerSocket = "/run/encrypt-platform/docker.sock"
-	DefaultDockerRoot   = "/var/lib/encrypt-platform/dockerd"
-	DefaultListenAddr   = "127.0.0.1:18080"
+	DefaultConfigPath       = "/etc/encrypt-platform/config.json"
+	DefaultTrustPath        = "/etc/encrypt-platform/trust.json"
+	DefaultIdentityDir      = "/etc/encrypt-platform/identity"
+	DefaultRunRoot          = "/run/encrypt-platform"
+	DefaultDataRoot         = "/var/lib/encrypt-platform/data"
+	DefaultLeaseDir         = "/var/lib/encrypt-platform/leases"
+	DefaultStateDir         = "/var/lib/encrypt-platform/state"
+	DefaultArtifactDir      = "/var/lib/encrypt-platform/artifacts"
+	DefaultDockerSocket     = "/run/encrypt-platform/docker.sock"
+	DefaultDockerRoot       = "/var/lib/encrypt-platform/dockerd"
+	DefaultDockerConfigDir  = "/run/encrypt-platform/docker-config"
+	DefaultListenAddr       = "127.0.0.1:18080"
+	DefaultMinAvailMemMB    = 512
+	DefaultContainerMemMB   = 768
+	DefaultContainerCPUs    = "1.5"
+	DefaultContainerUID     = 10001
+	DefaultContainerGID     = 10001
 )
 
 type Config struct {
-	ServerURL          string `json:"server_url"`
-	ListenAddr         string `json:"listen_addr"`
-	MaxTmpfsMB         int    `json:"max_tmpfs_mb"`
-	DockerSocket       string `json:"docker_socket"`
-	DockerDataRoot     string `json:"docker_data_root"`
-	RuntimeImage       string `json:"runtime_image"`
-	DataRoot           string `json:"data_root"`
-	RunRoot            string `json:"run_root"`
-	IdentityDir        string `json:"identity_dir"`
-	TrustPath          string `json:"trust_path"`
-	LeaseDir           string `json:"lease_dir"`
-	StateDir           string `json:"state_dir"`
-	ArtifactDir        string `json:"artifact_dir"`
-	HeartbeatInterval  string `json:"heartbeat_interval"`
-	RenewCheckInterval string `json:"renew_check_interval"`
-	AllowInsecureHTTP  bool   `json:"allow_insecure_http,omitempty"`
+	ServerURL            string `json:"server_url"`
+	ListenAddr           string `json:"listen_addr"`
+	MaxTmpfsMB           int    `json:"max_tmpfs_mb"`
+	MinAvailableMemoryMB int    `json:"min_available_memory_mb,omitempty"`
+	ContainerMemoryMB    int    `json:"container_memory_mb,omitempty"`
+	ContainerCPUs        string `json:"container_cpus,omitempty"`
+	ContainerUID         int    `json:"container_uid,omitempty"`
+	ContainerGID         int    `json:"container_gid,omitempty"`
+	RequireNoSwap        bool   `json:"require_no_swap,omitempty"`
+	DockerSocket         string `json:"docker_socket"`
+	DockerDataRoot       string `json:"docker_data_root"`
+	DockerConfigDir      string `json:"docker_config_dir,omitempty"`
+	RuntimeImage         string `json:"runtime_image"`
+	DataRoot             string `json:"data_root"`
+	RunRoot              string `json:"run_root"`
+	IdentityDir          string `json:"identity_dir"`
+	TrustPath            string `json:"trust_path"`
+	LeaseDir             string `json:"lease_dir"`
+	StateDir             string `json:"state_dir"`
+	ArtifactDir          string `json:"artifact_dir"`
+	HeartbeatInterval    string `json:"heartbeat_interval"`
+	RenewCheckInterval   string `json:"renew_check_interval"`
+	AllowInsecureHTTP    bool   `json:"allow_insecure_http,omitempty"`
 }
 
 func Default() *Config {
 	return &Config{
-		ListenAddr:         DefaultListenAddr,
-		MaxTmpfsMB:         512,
-		DockerSocket:       DefaultDockerSocket,
-		DockerDataRoot:     DefaultDockerRoot,
-		RuntimeImage:       "encrypt-platform/php-runtime:8.3-v1",
-		DataRoot:           DefaultDataRoot,
-		RunRoot:            DefaultRunRoot,
-		IdentityDir:        DefaultIdentityDir,
-		TrustPath:          DefaultTrustPath,
-		LeaseDir:           DefaultLeaseDir,
-		StateDir:           DefaultStateDir,
-		ArtifactDir:        DefaultArtifactDir,
-		HeartbeatInterval:  "6h",
-		RenewCheckInterval: "1h",
+		ListenAddr:           DefaultListenAddr,
+		MaxTmpfsMB:           512,
+		MinAvailableMemoryMB: DefaultMinAvailMemMB,
+		ContainerMemoryMB:    DefaultContainerMemMB,
+		ContainerCPUs:        DefaultContainerCPUs,
+		ContainerUID:         DefaultContainerUID,
+		ContainerGID:         DefaultContainerGID,
+		RequireNoSwap:        false,
+		DockerSocket:         DefaultDockerSocket,
+		DockerDataRoot:       DefaultDockerRoot,
+		DockerConfigDir:      DefaultDockerConfigDir,
+		RuntimeImage:         "encrypt-platform/php-runtime:8.3-v1",
+		DataRoot:             DefaultDataRoot,
+		RunRoot:              DefaultRunRoot,
+		IdentityDir:          DefaultIdentityDir,
+		TrustPath:            DefaultTrustPath,
+		LeaseDir:             DefaultLeaseDir,
+		StateDir:             DefaultStateDir,
+		ArtifactDir:          DefaultArtifactDir,
+		HeartbeatInterval:    "6h",
+		RenewCheckInterval:   "1h",
 	}
 }
 
@@ -87,11 +107,42 @@ func Load(path string) (*Config, error) {
 			cfg.MaxTmpfsMB = n
 		}
 	}
+	if v := os.Getenv("ENCRYPT_MIN_AVAILABLE_MEMORY_MB"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 128 && n <= 16384 {
+			cfg.MinAvailableMemoryMB = n
+		}
+	}
+	if v := os.Getenv("ENCRYPT_CONTAINER_MEMORY_MB"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 128 && n <= 8192 {
+			cfg.ContainerMemoryMB = n
+		}
+	}
+	if v := os.Getenv("ENCRYPT_CONTAINER_CPUS"); v != "" {
+		cfg.ContainerCPUs = v
+	}
+	if v := os.Getenv("ENCRYPT_CONTAINER_UID"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.ContainerUID = n
+		}
+	}
+	if v := os.Getenv("ENCRYPT_CONTAINER_GID"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.ContainerGID = n
+		}
+	}
+	if v := os.Getenv("ENCRYPT_REQUIRE_NO_SWAP"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.RequireNoSwap = b
+		}
+	}
 	if v := os.Getenv("ENCRYPT_DOCKER_SOCKET"); v != "" {
 		cfg.DockerSocket = v
 	}
 	if v := os.Getenv("ENCRYPT_DOCKER_DATA_ROOT"); v != "" {
 		cfg.DockerDataRoot = v
+	}
+	if v := os.Getenv("ENCRYPT_DOCKER_CONFIG_DIR"); v != "" {
+		cfg.DockerConfigDir = v
 	}
 	if v := os.Getenv("ENCRYPT_DATA_ROOT"); v != "" {
 		cfg.DataRoot = v
@@ -106,6 +157,20 @@ func Load(path string) (*Config, error) {
 		if b, err := strconv.ParseBool(v); err == nil {
 			cfg.AllowInsecureHTTP = b
 		}
+	}
+
+	// Preserve safe defaults for legacy config.json files missing newer optional keys.
+	if cfg.MinAvailableMemoryMB == 0 {
+		cfg.MinAvailableMemoryMB = DefaultMinAvailMemMB
+	}
+	if cfg.ContainerMemoryMB == 0 {
+		cfg.ContainerMemoryMB = DefaultContainerMemMB
+	}
+	if cfg.ContainerCPUs == "" {
+		cfg.ContainerCPUs = DefaultContainerCPUs
+	}
+	if cfg.DockerConfigDir == "" {
+		cfg.DockerConfigDir = filepath.Join(cfg.RunRoot, "docker-config")
 	}
 	return cfg, nil
 }

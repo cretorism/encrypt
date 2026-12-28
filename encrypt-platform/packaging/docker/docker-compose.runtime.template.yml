@@ -7,10 +7,16 @@ name: encp_${PROJECT_SLUG}
 services:
   app:
     image: encrypt-platform/php-runtime:8.3-v1
-    restart: unless-stopped
+    user: "10001:10001"
+    restart: "no"
     read_only: true
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    ulimits:
+      core: 0
     ports:
       # STRICTLY localhost only — Cloudflare Tunnel routes public domain here.
       - "127.0.0.1:18080:8080"
@@ -20,7 +26,7 @@ services:
         source: /run/encrypt-platform/apps/${PROJECT_SLUG}/app
         target: /var/www/app
         read_only: true
-      # Persistent application data stored on client VPS 3 TB disk (READ-WRITE)
+      # Persistent application data stored on client VPS disk (READ-WRITE)
       - type: bind
         source: /var/lib/encrypt-platform/data/${PROJECT_SLUG}/storage/app
         target: /var/www/app/storage/app
@@ -32,13 +38,14 @@ services:
         target: /var/www/app/.env
         read_only: true
     tmpfs:
-      - /tmp:size=64m,mode=1777
-      - /run:size=16m
-      - /var/www/app/bootstrap/cache:size=32m
-      - /var/www/app/storage/framework/cache:size=64m
-      - /var/www/app/storage/framework/sessions:size=32m
-      - /var/www/app/storage/framework/views:size=64m
-    mem_limit: 1024m
+      - /tmp:size=64m,mode=1770,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /run:size=16m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /var/www/app/bootstrap/cache:size=32m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/cache:size=64m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/sessions:size=32m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/views:size=64m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+    mem_limit: 768m
+    memswap_limit: 768m
     cpus: "1.5"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/up"]

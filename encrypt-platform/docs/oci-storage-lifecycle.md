@@ -93,3 +93,9 @@ Keeping the shared runtime base image on persistent disk and the proprietary app
 
 - **Protects against:** Casual copying of `.secure` artifacts, offline inspection of VPS disks after shutdown/reboot, tampering with artifacts/manifests/leases, and accidental leakage into persistent Docker storage.
 - **Does NOT protect against:** A hostile VPS root administrator actively inspecting live RAM, mounted `tmpfs`, or running container processes during execution.
+
+## 5. Stage A3 Runtime Controls Implemented (Option 1 Pre-Hardening)
+
+- **Archive extraction limits:** Bounded encrypted payload (`512 MiB`), compressed archive (`512 MiB`), expanded total (`1 GiB`, clamped to the deployment's `tmpfs` size), entry count (`50,000`), file count (`40,000`), per-file size (`64 MiB`), path length (`512`), and depth (`32`). Duplicate normalized paths, hardlinks, escaping paths, symlink parent traversal, and symlinks (by default) are rejected; any error clears partially extracted contents inside the mountpoint without deleting the mountpoint itself.
+- **Non-root container execution:** Both `WriteIsolatedCompose` and the Docker/Compose reference templates enforce `10001:10001` (refusing UID/GID `0`), `restart: "no"`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit: 256`, `ulimits.core: 0`, and `memswap_limit` equal to `mem_limit`.
+- **Fail-closed supervision & cleanup:** `open` and `daemon` share the same mandatory supervision loop under a per-deployment exclusive `flock`, verify container stop (with force-kill fallback) and `/proc/mounts` unmount before removing directories or `compose.yml`, and preserve state for retry whenever cleanup fails.

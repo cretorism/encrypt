@@ -12,22 +12,81 @@ use RuntimeException;
 class CryptoEnvelopeService
 {
     /**
-     * Load a raw key from a root-protected file (stored as base64 or raw binary).
+     * Load a raw private key from a protected local file (stored as raw binary or canonical base64).
+     * Rejects symlinks, non-regular files, overly permissive modes, unexpected owners, and
+     * malformed key material without ever modifying permissions or leaking key contents.
      */
-    public function loadPrivateKey(string $path, int $expectedLength): string
+    public function loadPrivateKey(string $path, int $expectedLength, ?int $expectedOwnerUid = null): string
     {
+        if ($expectedLength <= 0) {
+            throw new RuntimeException('Expected private key length must be positive.');
+        }
+        if ($path === '' || str_contains($path, "\0") || ! str_starts_with($path, '/') || preg_match('#(^|/)\.\.(/|$)#', $path)) {
+            throw new RuntimeException('Private key path must be a clean absolute path.');
+        }
+
+        clearstatcache(true, $path);
+        $stat = @lstat($path);
+        if ($stat === false) {
+            throw new RuntimeException("Private key file does not exist or cannot be inspected: {$path}");
+        }
+
+        $mode = (int) $stat['mode'];
+        $fileType = $mode & 0170000;
+        if ($fileType === 0120000) {
+            throw new RuntimeException("Private key path must not be a symlink: {$path}");
+        }
+        if ($fileType !== 0100000) {
+            throw new RuntimeException("Private key path must be a regular file: {$path}");
+        }
         if (! is_readable($path)) {
             throw new RuntimeException("Private key file is not readable: {$path}");
         }
 
-        $raw = trim((string) file_get_contents($path));
+        $perms = $mode & 0777;
+        if (($perms & 0077) !== 0) {
+            throw new RuntimeException("Private key file permissions are too permissive (require owner-only mode such as 0400): {$path}");
+        }
+
+        $ownerPolicy = $expectedOwnerUid;
+        if ($ownerPolicy === null && function_exists('config')) {
+            $cfgVal = config('encrypt.key_owner_uid');
+            if ($cfgVal !== null && $cfgVal !== '') {
+                $ownerPolicy = (int) $cfgVal;
+            }
+        }
+        $fileUid = (int) $stat['uid'];
+        if ($ownerPolicy !== null) {
+            if ($fileUid !== $ownerPolicy) {
+                throw new RuntimeException("Private key file owner does not match configured owner UID policy: {$path}");
+            }
+        } elseif (function_exists('posix_geteuid')) {
+            $euid = posix_geteuid();
+            if ($fileUid !== $euid && $fileUid !== 0) {
+                throw new RuntimeException("Private key file must be owned by the service user or root: {$path}");
+            }
+        }
+
+        $size = (int) $stat['size'];
+        if ($size <= 0 || $size > 4096) {
+            throw new RuntimeException("Invalid private key file size at: {$path}");
+        }
+
+        $raw = @file_get_contents($path);
+        if ($raw === false) {
+            throw new RuntimeException("Failed reading private key file: {$path}");
+        }
         if (strlen($raw) === $expectedLength) {
             return $raw;
         }
 
-        $decoded = base64_decode($raw, true);
-        if ($decoded === false || strlen($decoded) !== $expectedLength) {
-            throw new RuntimeException("Invalid private key length at: {$path}");
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            throw new RuntimeException("Private key file is empty at: {$path}");
+        }
+        $decoded = base64_decode($trimmed, true);
+        if ($decoded === false || base64_encode($decoded) !== $trimmed || strlen($decoded) !== $expectedLength) {
+            throw new RuntimeException("Invalid private key format or length at: {$path}");
         }
 
         return $decoded;

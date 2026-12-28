@@ -1,19 +1,25 @@
 [Unit]
 Description=Encrypt Platform Client Runtime (%i)
-After=network-online.target
-Wants=network-online.target
+# Requires the isolated Encrypt Platform dockerd unit (not the host's system docker.service).
+After=network-online.target encrypt-platform-dockerd.service
+Wants=network-online.target encrypt-platform-dockerd.service
 
 [Service]
 Type=simple
+# Root is required only by the supervisor to mount/unmount tmpfs and verify isolated dockerd.
+# Application containers run strictly unprivileged (default 10001:10001) with restart: "no".
 User=root
 # Optional environment overrides (primary config is /etc/encrypt-platform/config.json)
 EnvironmentFile=-/etc/encrypt-platform/overrides.env
 ExecStart=/usr/local/bin/encrypt_platform daemon --config /etc/encrypt-platform/config.json --artifact /var/lib/encrypt-platform/artifacts/%i.secure
 ExecStop=/usr/local/bin/encrypt_platform stop --config /etc/encrypt-platform/config.json --slug %i
+# On crash or unexpected exit, systemd restarts the supervisor which first cleans up stale
+# containers/tmpfs mounts before re-validating the license and restarting.
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=45
 LimitNOFILE=65536
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target
