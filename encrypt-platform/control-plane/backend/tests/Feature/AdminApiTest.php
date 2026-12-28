@@ -121,6 +121,10 @@ class AdminApiTest extends TestCase
         $adminHeaders = ['Authorization' => "Bearer {$adminToken}"];
         $devHeaders = ['Authorization' => "Bearer {$devToken}"];
 
+        $resetAuth = function (): void {
+            $this->app['auth']->forgetGuards();
+        };
+
         // Create a project while active so we can also test project releases index.
         $projectId = $this->withHeaders($adminHeaders)
             ->postJson('/api/v1/admin/projects', [
@@ -128,8 +132,14 @@ class AdminApiTest extends TestCase
                 'name' => 'Revoked User Proj',
             ])->assertCreated()->json('data.id');
 
-        // Confirm active user can read admin & dev routes.
+        // Confirm active admin token works on admin API and is denied (403) on dev API.
+        $resetAuth();
         $this->withHeaders($adminHeaders)->getJson('/api/v1/admin/dashboard/summary')->assertOk();
+        $resetAuth();
+        $this->withHeaders($adminHeaders)->getJson('/api/v1/dev/projects')->assertStatus(403);
+
+        // Confirm active scoped dev token works on dev API.
+        $resetAuth();
         $this->withHeaders($devHeaders)->getJson('/api/v1/dev/projects')->assertOk();
 
         // Transition is_active true -> false: must revoke all tokens immediately.
@@ -137,30 +147,40 @@ class AdminApiTest extends TestCase
         $this->assertSame(0, $admin->tokens()->count());
 
         // Old admin & dev tokens must be rejected across read and write endpoints.
+        $resetAuth();
         $this->withHeaders($adminHeaders)->getJson('/api/v1/admin/dashboard/summary')->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($adminHeaders)->getJson('/api/v1/admin/projects')->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($adminHeaders)->getJson('/api/v1/admin/clients')->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($adminHeaders)->getJson("/api/v1/admin/projects/{$projectId}/releases")->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($adminHeaders)->getJson('/api/v1/admin/licenses')->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($adminHeaders)->getJson('/api/v1/admin/deployments')->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($adminHeaders)->postJson('/api/v1/admin/projects', [
             'slug' => 'should-fail',
             'name' => 'Should Fail',
         ])->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($adminHeaders)->postJson('/api/v1/admin/auth/dev-tokens', [
             'name' => 'blocked-cli',
-            'abilities' => ['project:read'],
         ])->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($devHeaders)->getJson('/api/v1/dev/projects')->assertStatus(401);
 
         // Even if a token is attached to an inactive user directly (bypassing update hook),
         // the active-account middleware must still reject every admin and dev request.
         $directInactiveToken = $admin->createToken('stale-direct', ['admin:access'])->plainTextToken;
+        $resetAuth();
         $this->withHeaders(['Authorization' => "Bearer {$directInactiveToken}"])
             ->getJson('/api/v1/admin/projects')
             ->assertStatus(401);
 
         $directInactiveDevToken = $admin->createToken('stale-direct-dev', ['project:read'])->plainTextToken;
+        $resetAuth();
         $this->withHeaders(['Authorization' => "Bearer {$directInactiveDevToken}"])
             ->getJson('/api/v1/dev/projects')
             ->assertStatus(401);
@@ -169,14 +189,18 @@ class AdminApiTest extends TestCase
         $admin->tokens()->delete();
         $admin->update(['is_active' => true]);
 
+        $resetAuth();
         $this->withHeaders($adminHeaders)->getJson('/api/v1/admin/dashboard/summary')->assertStatus(401);
+        $resetAuth();
         $this->withHeaders($devHeaders)->getJson('/api/v1/dev/projects')->assertStatus(401);
 
         // Fresh login after reactivation issues a new working token.
+        $resetAuth();
         $newLogin = $this->postJson('/api/v1/admin/auth/login', [
             'email' => 'ops-admin@example.com',
             'password' => 'StrongTestPassword123!',
         ])->assertOk();
+        $resetAuth();
         $this->withHeaders(['Authorization' => 'Bearer '.$newLogin->json('token')])
             ->getJson('/api/v1/admin/dashboard/summary')
             ->assertOk();

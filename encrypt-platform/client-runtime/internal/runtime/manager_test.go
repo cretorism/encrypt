@@ -630,8 +630,17 @@ func TestMemoryAndSwapProtection(t *testing.T) {
 		if len(res.Warnings) == 0 || len(res.ActiveSwaps) != 1 {
 			t.Fatalf("expected active swap warning, got: %+v", res)
 		}
-		if len(runner.calls) != 1 || strings.Contains(strings.Join(runner.calls[0].args, " "), "noswap") {
-			t.Fatalf("did not expect noswap option on 5.15 kernel: %+v", runner.calls)
+		if len(runner.calls) != 1 {
+			t.Fatalf("expected exactly 1 mount call, got %d: %+v", len(runner.calls), runner.calls)
+		}
+		args := runner.calls[0].args
+		if len(args) != 6 || args[0] != "-t" || args[1] != "tmpfs" || args[2] != "-o" || args[4] != "tmpfs" || args[5] != mountDir {
+			t.Fatalf("unexpected mount command arguments: %+v", args)
+		}
+		for _, opt := range strings.Split(args[3], ",") {
+			if opt == "noswap" {
+				t.Fatalf("did not expect noswap mount option on 5.15 kernel: %q", args[3])
+			}
 		}
 	})
 }
