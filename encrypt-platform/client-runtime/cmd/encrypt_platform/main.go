@@ -76,14 +76,16 @@ func printUsage() {
 
 Usage:
   encrypt_platform install [--server <url>]             Create isolated dirs, config & device identity
-  encrypt_platform trust --server <url>                 Fetch & pin Control Plane trust bundle
-  encrypt_platform activate <file.secure> [--license]   Enroll VPS & obtain initial 14-day signed lease
-  encrypt_platform open <file.secure>                   Verify, lease, decrypt to tmpfs, launch at 127.0.0.1:18080
-  encrypt_platform daemon --artifact <file.secure>      Supervise app, renew lease & send heartbeats
-  encrypt_platform status [--slug <slug>]               Show active lease & local healthcheck status
-  encrypt_platform renew <file.secure>                  Force immediate 14-day lease renewal
-  encrypt_platform stop --slug <slug>                   Stop container & wipe RAM tmpfs (keeps data)
-  encrypt_platform uninstall                            Remove config/dirs (preserves persistent data)`)
+  encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>  Fetch & verify Control Plane trust bundle
+  encrypt_platform trust --server <url> --pin-key <base64>              Verify using pinned Ed25519 public key
+  encrypt_platform trust --server <url> --dev-insecure-tofu             DEV ONLY: unauthenticated first-use trust
+  encrypt_platform activate <file.secure> [--license]                   Enroll VPS & obtain initial 14-day signed lease
+  encrypt_platform open <file.secure>                                   Verify, lease, decrypt to tmpfs, launch at 127.0.0.1:18080
+  encrypt_platform daemon --artifact <file.secure>                      Supervise app, renew lease & send heartbeats
+  encrypt_platform status [--slug <slug>] [--health-path </up>]         Show active lease & local healthcheck status
+  encrypt_platform renew <file.secure>                                  Force immediate 14-day lease renewal
+  encrypt_platform stop --slug <slug>                                   Stop container & wipe RAM tmpfs (keeps data)
+  encrypt_platform uninstall                                            Remove config/dirs (preserves persistent data)`)
 }
 
 func cmdInstall(args []string) (int, error) {
@@ -150,6 +152,10 @@ func cmdTrust(args []string) (int, error) {
 	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Config file path")
 	serverURL := fs.String("server", "", "Control Plane URL")
+	pinKey := fs.String("pin-key", "", "Independently verified base64 raw 32-byte Ed25519 licensing signing public key")
+	pinFP := fs.String("pin-fingerprint", "", "Independently verified SHA-256 fingerprint (sha256:<hex>) of licensing signing key")
+	devTOFU := fs.Bool("dev-insecure-tofu", false, "DEVELOPMENT ONLY: allow unauthenticated trust-on-first-use without key pinning")
+	allowHTTP := fs.Bool("allow-insecure-http", false, "DEVELOPMENT ONLY: allow non-loopback http:// licensing server URL")
 	if err := fs.Parse(args); err != nil {
 		return spec.ExitUsage, err
 	}
@@ -164,22 +170,40 @@ func cmdTrust(args []string) (int, error) {
 	if urlStr == "" {
 		return spec.ExitUsage, errors.New("--server is required")
 	}
+	if *pinKey == "" && *pinFP == "" && !*devTOFU {
+		return spec.ExitUsage, errors.New("production trust enrollment requires --pin-fingerprint <sha256:...> or --pin-key <base64> (pass --dev-insecure-tofu only for local development)")
+	}
+	if *devTOFU && *pinKey == "" && *pinFP == "" {
+		fmt.Fprintln(os.Stderr, "WARNING: --dev-insecure-tofu enabled. Trust bundle is NOT authenticated against an independent key fingerprint. Do NOT use in production.")
+	}
 
-	client, err := licensing.NewClient(urlStr)
+	insecure := *allowHTTP || cfg.AllowInsecureHTTP
+	client, err := licensing.NewClient(urlStr, insecure)
 	if err != nil {
 		return spec.ExitUsage, err
 	}
-	env, err := client.FetchTrustBundle()
+	env, err := client.FetchTrustBundle(licensing.TrustPinOptions{
+		PinnedKeyB64:      *pinKey,
+		PinnedFingerprint: *pinFP,
+		DevInsecureTOFU:   *devTOFU,
+	})
 	if err != nil {
-		return spec.ExitNetwork, err
+		return spec.ExitSignatureInvalid, err
 	}
 	if err := licensing.SaveJSONAtomic(cfg.TrustPath, env, 0644); err != nil {
 		return spec.ExitGeneral, err
 	}
 	cfg.ServerURL = strings.TrimRight(urlStr, "/")
+	if *allowHTTP {
+		cfg.AllowInsecureHTTP = true
+	}
 	_ = config.Save(*cfgPath, cfg)
 
-	fmt.Printf("Verified and pinned trust bundle at %s (signing key: %s)\n", cfg.TrustPath, env.SigningKeyID)
+	if env.TrustMode == "pinned" {
+		fmt.Printf("Verified (pinned) and saved trust bundle at %s (key: %s, fingerprint: %s)\n", cfg.TrustPath, env.SigningKeyID, env.PinnedFingerprint)
+	} else {
+		fmt.Printf("Saved UNPINNED development trust bundle at %s (key: %s, mode: dev_tofu)\n", cfg.TrustPath, env.SigningKeyID)
+	}
 	return spec.ExitOK, nil
 }
 
@@ -230,11 +254,11 @@ func cmdActivate(args []string) (int, error) {
 	}
 	defer id.Zero()
 
-	client, err := licensing.NewClient(cfg.ServerURL)
+	client, err := licensing.NewClient(cfg.ServerURL, cfg.AllowInsecureHTTP)
 	if err != nil {
 		return spec.ExitUsage, err
 	}
-	leaseResp, err := client.Activate(key, id, &parsed.Manifest, runtimeVersion)
+	leaseResp, err := client.Activate(key, id, &parsed.Manifest, parsed.VerifiedCiphertextSHA256Hex, runtimeVersion)
 	if err != nil {
 		return spec.ExitLicenseDenied, err
 	}
@@ -310,7 +334,7 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 		fmt.Fprintf(os.Stderr, "warning: %s — forcing online renewal\n", err)
 	}
 
-	client, err := licensing.NewClient(cfg.ServerURL)
+	client, err := licensing.NewClient(cfg.ServerURL, cfg.AllowInsecureHTTP)
 	if err != nil {
 		return spec.ExitUsage, err
 	}
@@ -322,9 +346,9 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 			key = os.Getenv("ENCRYPT_LICENSE_KEY")
 		}
 		if key == "" && state != nil && state.InstallationID != "" {
-			leaseResp, err = client.Renew(state.InstallationID, id, &parsed.Manifest)
+			leaseResp, err = client.Renew(state.InstallationID, id, &parsed.Manifest, parsed.VerifiedCiphertextSHA256Hex)
 		} else if key != "" {
-			leaseResp, err = client.Activate(key, id, &parsed.Manifest, runtimeVersion)
+			leaseResp, err = client.Activate(key, id, &parsed.Manifest, parsed.VerifiedCiphertextSHA256Hex, runtimeVersion)
 		} else {
 			return spec.ExitLicenseDenied, errors.New("no active lease; run `encrypt_platform activate` or pass --license")
 		}
@@ -340,7 +364,7 @@ func cmdOpen(args []string, daemonMode bool) (int, error) {
 			return spec.ExitSignatureInvalid, err
 		}
 		if err := licensing.CheckLeaseValidity(&leaseResp.Lease, now); err != nil {
-			renewed, rErr := client.Renew(leaseResp.InstallationID, id, &parsed.Manifest)
+			renewed, rErr := client.Renew(leaseResp.InstallationID, id, &parsed.Manifest, parsed.VerifiedCiphertextSHA256Hex)
 			if rErr != nil {
 				return spec.ExitLicenseDenied, fmt.Errorf("lease expired and renewal failed: %w", rErr)
 			}
@@ -482,7 +506,7 @@ func superviseLoop(
 		case <-renewTicker.C:
 			now := time.Now().UTC()
 			if licensing.NeedsRenewal(&leaseResp.Lease, now) {
-				renewed, err := client.Renew(leaseResp.InstallationID, id, &parsed.Manifest)
+				renewed, err := client.Renew(leaseResp.InstallationID, id, &parsed.Manifest, parsed.VerifiedCiphertextSHA256Hex)
 				if err != nil {
 					var apiErr *licensing.APIError
 					if errors.As(err, &apiErr) && apiErr.IsRevoked() {
@@ -545,11 +569,11 @@ func cmdRenew(args []string) (int, error) {
 	}
 	defer id.Zero()
 
-	client, err := licensing.NewClient(cfg.ServerURL)
+	client, err := licensing.NewClient(cfg.ServerURL, cfg.AllowInsecureHTTP)
 	if err != nil {
 		return spec.ExitUsage, err
 	}
-	renewed, err := client.Renew(current.InstallationID, id, &parsed.Manifest)
+	renewed, err := client.Renew(current.InstallationID, id, &parsed.Manifest, parsed.VerifiedCiphertextSHA256Hex)
 	if err != nil {
 		return spec.ExitLicenseDenied, err
 	}
@@ -565,6 +589,7 @@ func cmdStatus(args []string) (int, error) {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Config file path")
 	slug := fs.String("slug", "", "Project slug")
+	healthPath := fs.String("health-path", "/up", "Healthcheck path override")
 	if err := fs.Parse(args); err != nil {
 		return spec.ExitUsage, err
 	}
@@ -582,7 +607,7 @@ func cmdStatus(args []string) (int, error) {
 			fmt.Printf("Project  : %s (no local lease)\n", *slug)
 		}
 	}
-	if err := runtime.CheckHealth(cfg.ListenAddr, "/up"); err != nil {
+	if err := runtime.CheckHealth(cfg.ListenAddr, *healthPath); err != nil {
 		fmt.Printf("Health   : unreachable on http://%s (%v)\n", cfg.ListenAddr, err)
 	} else {
 		fmt.Printf("Health   : OK on http://%s\n", cfg.ListenAddr)

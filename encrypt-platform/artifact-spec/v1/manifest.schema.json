@@ -244,7 +244,12 @@
       "properties": {
         "builder_version": { "type": "string" },
         "target_arch": { "type": "string" },
-        "notes": { "type": "string", "maxLength": 1000 }
+        "notes": { "type": "string", "maxLength": 1000 },
+        "allow_secrets": { "type": "boolean" },
+        "security_warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
       }
     }
   }

@@ -8,6 +8,7 @@ use App\Models\Installation;
 use App\Models\License;
 use App\Models\Release;
 use App\Services\AuditLogger;
+use App\Services\CanonicalJson;
 use App\Services\CryptoEnvelopeService;
 use App\Services\LeaseService;
 use App\Services\LicenseKeyService;
@@ -67,13 +68,18 @@ class RuntimeLicensingController
             'release.project_id' => ['required', 'uuid'],
             'release.release_id' => ['required', 'uuid'],
             'release.sequence_number' => ['required', 'integer', 'min:1'],
+            'release.archive_sha256_hex' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/'],
+            'release.ciphertext_sha256_hex' => ['nullable', 'string', 'regex:/^[a-f0-9]{64}$/'],
         ]);
 
-        if (! $this->consumeChallenge($data['challenge_id'], $data['nonce_b64'], 'activate')) {
-            return ApiError::make('CHALLENGE_EXPIRED', 'Challenge nonce is invalid, expired, or already used.', 401, $request);
+        $authPub = $data['installation']['auth_pubkey_ed25519_b64'];
+        $fingerprintHash = hash('sha256', $authPub.'|'.$data['installation']['seal_pubkey_x25519_b64']);
+        $fingerprint = 'sha256:'.$fingerprintHash;
+
+        if (! $this->consumeChallenge($data['challenge_id'], $data['nonce_b64'], 'activate', $fingerprint)) {
+            return ApiError::make('CHALLENGE_EXPIRED', 'Challenge nonce is invalid, expired, mismatched, or already used.', 401, $request);
         }
 
-        $authPub = $data['installation']['auth_pubkey_ed25519_b64'];
         $challengeMsg = config('encrypt.domains.challenge')
             .$data['challenge_id']."\x00"
             .$data['nonce_b64']."\x00"
@@ -100,11 +106,16 @@ class RuntimeLicensingController
             ->where('project_id', $license->project_id)
             ->first();
 
-        if ($error = $this->checkReleaseEligibility($license, $release, (int) $data['release']['sequence_number'], $request)) {
+        if ($error = $this->checkReleaseEligibility(
+            $license,
+            $release,
+            (int) $data['release']['sequence_number'],
+            $data['release']['archive_sha256_hex'],
+            $data['release']['ciphertext_sha256_hex'] ?? null,
+            $request,
+        )) {
             return $error;
         }
-
-        $fingerprintHash = hash('sha256', $authPub.'|'.$data['installation']['seal_pubkey_x25519_b64']);
 
         $installation = DB::transaction(function () use ($license, $data, $fingerprintHash, $request) {
             $lockedLicense = License::where('id', $license->id)->lockForUpdate()->first();
@@ -191,15 +202,18 @@ class RuntimeLicensingController
             'release.project_id' => ['required', 'uuid'],
             'release.release_id' => ['required', 'uuid'],
             'release.sequence_number' => ['required', 'integer', 'min:1'],
+            'release.archive_sha256_hex' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/'],
+            'release.ciphertext_sha256_hex' => ['nullable', 'string', 'regex:/^[a-f0-9]{64}$/'],
         ]);
-
-        if (! $this->consumeChallenge($data['challenge_id'], $data['nonce_b64'], 'renew')) {
-            return ApiError::make('CHALLENGE_EXPIRED', 'Challenge nonce is invalid, expired, or already used.', 401, $request);
-        }
 
         $installation = Installation::with('license')->find($data['installation_id']);
         if (! $installation) {
             return ApiError::make('NOT_FOUND', 'Installation not found.', 404, $request);
+        }
+
+        $fingerprint = 'sha256:'.hash('sha256', $installation->auth_pubkey_ed25519_b64.'|'.$installation->seal_pubkey_x25519_b64);
+        if (! $this->consumeChallenge($data['challenge_id'], $data['nonce_b64'], 'renew', $fingerprint)) {
+            return ApiError::make('CHALLENGE_EXPIRED', 'Challenge nonce is invalid, expired, mismatched, or already used.', 401, $request);
         }
 
         $challengeMsg = config('encrypt.domains.challenge')
@@ -230,7 +244,14 @@ class RuntimeLicensingController
             ->where('project_id', $license->project_id)
             ->first();
 
-        if ($error = $this->checkReleaseEligibility($license, $release, (int) $data['release']['sequence_number'], $request)) {
+        if ($error = $this->checkReleaseEligibility(
+            $license,
+            $release,
+            (int) $data['release']['sequence_number'],
+            $data['release']['archive_sha256_hex'],
+            $data['release']['ciphertext_sha256_hex'] ?? null,
+            $request,
+        )) {
             return $error;
         }
 
@@ -268,22 +289,32 @@ class RuntimeLicensingController
             'error_code' => ['nullable', 'string', 'max:64'],
         ]);
 
-        if (! $this->consumeChallenge($data['challenge_id'], $data['nonce_b64'], 'heartbeat')) {
-            return ApiError::make('CHALLENGE_EXPIRED', 'Challenge nonce is invalid, expired, or already used.', 401, $request);
-        }
-
         $installation = Installation::with('license')->find($data['installation_id']);
         if (! $installation) {
             return ApiError::make('NOT_FOUND', 'Installation not found.', 404, $request);
         }
 
-        $msg = config('encrypt.domains.challenge')
-            .$data['challenge_id']."\x00"
-            .$data['nonce_b64']."\x00"
-            .$data['release_id']."\x00"
-            .$installation->license->project_id;
+        $fingerprint = 'sha256:'.hash('sha256', $installation->auth_pubkey_ed25519_b64.'|'.$installation->seal_pubkey_x25519_b64);
+        if (! $this->consumeChallenge($data['challenge_id'], $data['nonce_b64'], 'heartbeat', $fingerprint)) {
+            return ApiError::make('CHALLENGE_EXPIRED', 'Challenge nonce is invalid, expired, mismatched, or already used.', 401, $request);
+        }
 
-        if (! $this->crypto->verifyRawSignature($msg, $data['signature_b64'], $installation->auth_pubkey_ed25519_b64)) {
+        $listenAddr = $data['listen_addr'] ?? '127.0.0.1:18080';
+        $errorCode = $data['error_code'] ?? '';
+        $heartbeatPayload = [
+            'challenge_id' => $data['challenge_id'],
+            'error_code' => $errorCode,
+            'installation_id' => $data['installation_id'],
+            'listen_addr' => $listenAddr,
+            'nonce_b64' => $data['nonce_b64'],
+            'project_id' => $installation->license->project_id,
+            'release_id' => $data['release_id'],
+            'state' => $data['state'],
+            'uptime_seconds' => (int) $data['uptime_seconds'],
+        ];
+        $jcs = CanonicalJson::encode($heartbeatPayload);
+
+        if (! $this->crypto->verifyCanonicalJson((string) config('encrypt.domains.heartbeat'), $jcs, $data['signature_b64'], $installation->auth_pubkey_ed25519_b64)) {
             return ApiError::make('AUTH_FAILED', 'Invalid heartbeat signature.', 401, $request);
         }
 
@@ -302,10 +333,10 @@ class RuntimeLicensingController
         $deployment->fill([
             'release_id' => $data['release_id'],
             'state' => $revoked ? 'revoked' : $data['state'],
-            'listen_addr' => $data['listen_addr'] ?? '127.0.0.1:18080',
-            'uptime_seconds' => $data['uptime_seconds'],
+            'listen_addr' => $listenAddr,
+            'uptime_seconds' => (int) $data['uptime_seconds'],
             'last_heartbeat_at' => now()->utc(),
-            'last_error_code' => $data['error_code'] ?? null,
+            'last_error_code' => $errorCode !== '' ? $errorCode : null,
         ])->save();
 
         return response()->json([
@@ -314,11 +345,12 @@ class RuntimeLicensingController
         ]);
     }
 
-    private function consumeChallenge(string $id, string $nonceB64, string $purpose): bool
+    private function consumeChallenge(string $id, string $nonceB64, string $purpose, string $installationFingerprint): bool
     {
         $updated = Challenge::where('id', $id)
             ->where('nonce_b64', $nonceB64)
             ->where('purpose', $purpose)
+            ->where('installation_fingerprint', $installationFingerprint)
             ->whereNull('consumed_at')
             ->where('expires_at', '>', now()->utc())
             ->update(['consumed_at' => now()->utc()]);
@@ -343,8 +375,14 @@ class RuntimeLicensingController
         return null;
     }
 
-    private function checkReleaseEligibility(License $license, ?Release $release, int $seq, Request $request): ?JsonResponse
-    {
+    private function checkReleaseEligibility(
+        License $license,
+        ?Release $release,
+        int $seq,
+        string $archiveSha256Hex,
+        ?string $ciphertextSha256Hex,
+        Request $request,
+    ): ?JsonResponse {
         if (! $release) {
             return ApiError::make('NOT_FOUND', 'Release not registered for this project.', 404, $request);
         }
@@ -355,6 +393,18 @@ class RuntimeLicensingController
 
         if ($release->sequence_number < $license->min_sequence_number || $seq < $license->min_sequence_number) {
             return ApiError::make('RELEASE_DOWNGRADE_BLOCKED', 'This license requires a newer release sequence number.', 403, $request);
+        }
+
+        if (! hash_equals(strtolower($release->archive_sha256_hex), strtolower($archiveSha256Hex))) {
+            return ApiError::make('ARTIFACT_DIGEST_MISMATCH', 'Artifact archive SHA-256 does not match the registered release.', 403, $request);
+        }
+
+        $manifestData = json_decode($release->manifest_json, true);
+        $registeredCiphertextHash = is_array($manifestData) ? ($manifestData['payload']['ciphertext_sha256_hex'] ?? null) : null;
+        if (is_string($registeredCiphertextHash) && $registeredCiphertextHash !== '' && $ciphertextSha256Hex !== null && $ciphertextSha256Hex !== '') {
+            if (! hash_equals(strtolower($registeredCiphertextHash), strtolower($ciphertextSha256Hex))) {
+                return ApiError::make('ARTIFACT_DIGEST_MISMATCH', 'Artifact ciphertext SHA-256 does not match the registered release.', 403, $request);
+            }
         }
 
         return null;

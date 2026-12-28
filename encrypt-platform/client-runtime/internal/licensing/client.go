@@ -2,10 +2,16 @@ package licensing
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,9 +42,17 @@ func (e *APIError) IsRevoked() bool {
 }
 
 type SignedTrustEnvelope struct {
-	Bundle       spec.TrustBundle `json:"bundle"`
-	SigningKeyID string           `json:"signing_key_id"`
-	SignatureB64 string           `json:"signature_b64"`
+	Bundle            spec.TrustBundle `json:"bundle"`
+	SigningKeyID      string           `json:"signing_key_id"`
+	SignatureB64      string           `json:"signature_b64"`
+	TrustMode         string           `json:"trust_mode,omitempty"`         // pinned | dev_tofu
+	PinnedFingerprint string           `json:"pinned_fingerprint,omitempty"` // sha256:<hex>
+}
+
+type TrustPinOptions struct {
+	PinnedKeyB64      string
+	PinnedFingerprint string
+	DevInsecureTOFU   bool
 }
 
 type ChallengeResponse struct {
@@ -67,11 +81,27 @@ type Client struct {
 	HTTP    *http.Client
 }
 
-func NewClient(serverURL string) (*Client, error) {
+func isLoopbackHost(host string) bool {
+	h := host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func NewClient(serverURL string, allowInsecureHTTP bool) (*Client, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("invalid server URL: %s", serverURL)
+	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Host) && !allowInsecureHTTP {
+		return nil, fmt.Errorf("refusing insecure http:// URL %q for non-loopback host (use https:// or explicitly pass --allow-insecure-http for development)", serverURL)
 	}
 	return &Client{
 		BaseURL: trimmed + "/api/v1",
@@ -79,34 +109,121 @@ func NewClient(serverURL string) (*Client, error) {
 	}, nil
 }
 
-func (c *Client) FetchTrustBundle() (*SignedTrustEnvelope, error) {
+// KeyFingerprint returns "sha256:<lowercase-hex>" for a raw 32-byte Ed25519 public key (base64).
+func KeyFingerprint(pubB64 string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pubB64))
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return "", errors.New("public key must be canonical base64 encoding a 32-byte Ed25519 key")
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// NormalizeFingerprint accepts "sha256:<64 hex>" or "<64 hex>" and normalizes it.
+func NormalizeFingerprint(fp string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(fp))
+	clean = strings.TrimPrefix(clean, "sha256:")
+	if len(clean) != 64 {
+		return "", errors.New("pinned fingerprint must be a 64-character SHA-256 hex digest (optional sha256: prefix)")
+	}
+	if _, err := hex.DecodeString(clean); err != nil {
+		return "", errors.New("pinned fingerprint contains non-hex characters")
+	}
+	return "sha256:" + clean, nil
+}
+
+func (c *Client) FetchTrustBundle(opts TrustPinOptions) (*SignedTrustEnvelope, error) {
+	if opts.PinnedKeyB64 == "" && opts.PinnedFingerprint == "" && !opts.DevInsecureTOFU {
+		return nil, errors.New("trust enrollment requires --pin-key or --pin-fingerprint (or explicit --dev-insecure-tofu for development only); verifying against a key carried inside the untrusted bundle does not establish authenticity")
+	}
 	var out SignedTrustEnvelope
 	if err := c.doJSON(http.MethodGet, "/public/trust-bundle", nil, &out); err != nil {
 		return nil, err
 	}
-	if err := VerifyTrustBundle(&out, ""); err != nil {
+	if err := VerifyTrustBundleWithOptions(&out, opts); err != nil {
 		return nil, err
+	}
+	if opts.PinnedKeyB64 != "" || opts.PinnedFingerprint != "" {
+		out.TrustMode = "pinned"
+		if fp, err := KeyFingerprint(findBundleSigningKey(&out)); err == nil {
+			out.PinnedFingerprint = fp
+		}
+	} else {
+		out.TrustMode = "dev_tofu"
 	}
 	return &out, nil
 }
 
+func lookupBundleSigningKey(env *SignedTrustEnvelope) (spec.TrustKey, error) {
+	for _, k := range env.Bundle.LicensingSigningKeys {
+		if k.KeyID == env.SigningKeyID {
+			if k.Status != "active" {
+				return spec.TrustKey{}, fmt.Errorf("trust bundle signing key %q is not active (status: %s)", env.SigningKeyID, k.Status)
+			}
+			return k, nil
+		}
+	}
+	return spec.TrustKey{}, fmt.Errorf("trust bundle signing key %q not found in bundle", env.SigningKeyID)
+}
+
+func findBundleSigningKey(env *SignedTrustEnvelope) string {
+	k, err := lookupBundleSigningKey(env)
+	if err != nil {
+		return ""
+	}
+	return k.PublicKeyB64
+}
+
+// VerifyTrustBundle strictly requires an independently pinned Ed25519 public key.
 func VerifyTrustBundle(env *SignedTrustEnvelope, pinnedKeyPubB64 string) error {
+	return VerifyTrustBundleWithOptions(env, TrustPinOptions{PinnedKeyB64: pinnedKeyPubB64})
+}
+
+func VerifyTrustBundleWithOptions(env *SignedTrustEnvelope, opts TrustPinOptions) error {
 	jcs, err := crypto.CanonicalJSON(env.Bundle)
 	if err != nil {
 		return err
 	}
-	pub := pinnedKeyPubB64
-	if pub == "" {
-		for _, k := range env.Bundle.LicensingSigningKeys {
-			if k.KeyID == env.SigningKeyID && k.Status == "active" {
-				pub = k.PublicKeyB64
-				break
-			}
+
+	var pub string
+	switch {
+	case strings.TrimSpace(opts.PinnedKeyB64) != "":
+		pin := strings.TrimSpace(opts.PinnedKeyB64)
+		bundleKey, err := lookupBundleSigningKey(env)
+		if err != nil {
+			return err
 		}
+		if subtle.ConstantTimeCompare([]byte(bundleKey.PublicKeyB64), []byte(pin)) != 1 {
+			return errors.New("trust bundle signing key does not match independently pinned --pin-key")
+		}
+		pub = pin
+	case strings.TrimSpace(opts.PinnedFingerprint) != "":
+		wantFP, err := NormalizeFingerprint(opts.PinnedFingerprint)
+		if err != nil {
+			return err
+		}
+		bundleKey, err := lookupBundleSigningKey(env)
+		if err != nil {
+			return err
+		}
+		gotFP, err := KeyFingerprint(bundleKey.PublicKeyB64)
+		if err != nil {
+			return err
+		}
+		if subtle.ConstantTimeCompare([]byte(gotFP), []byte(wantFP)) != 1 {
+			return fmt.Errorf("trust bundle signing key fingerprint mismatch: got %s want %s", gotFP, wantFP)
+		}
+		pub = bundleKey.PublicKeyB64
+	case opts.DevInsecureTOFU:
+		bundleKey, err := lookupBundleSigningKey(env)
+		if err != nil {
+			return err
+		}
+		pub = bundleKey.PublicKeyB64
+	default:
+		return errors.New("refusing unpinned trust bundle verification without --pin-key, --pin-fingerprint, or --dev-insecure-tofu")
 	}
-	if pub == "" {
-		return fmt.Errorf("trust bundle signing key %q not found or inactive", env.SigningKeyID)
-	}
+
 	if !crypto.VerifyCanonicalJSON(spec.TrustSignDomain, jcs, env.SignatureB64, pub) {
 		return errors.New("trust bundle Ed25519 signature verification failed")
 	}
@@ -174,7 +291,7 @@ func (c *Client) RequestChallenge(fingerprint, purpose string) (*ChallengeRespon
 	return &out, err
 }
 
-func (c *Client) Activate(licenseKey string, id *identity.Identity, manifest *spec.Manifest, runtimeVersion string) (*spec.SignedLeaseResponse, error) {
+func (c *Client) Activate(licenseKey string, id *identity.Identity, manifest *spec.Manifest, actualCiphertextSHA256Hex, runtimeVersion string) (*spec.SignedLeaseResponse, error) {
 	ch, err := c.RequestChallenge(id.Fingerprint(), "activate")
 	if err != nil {
 		return nil, err
@@ -182,35 +299,51 @@ func (c *Client) Activate(licenseKey string, id *identity.Identity, manifest *sp
 	hostname, _ := os.Hostname()
 	sig := id.SignChallenge(ch.ChallengeID, ch.NonceB64, manifest.ReleaseID, manifest.ProjectID)
 
+	rel := map[string]any{
+		"project_id":         manifest.ProjectID,
+		"release_id":         manifest.ReleaseID,
+		"sequence_number":    manifest.SequenceNumber,
+		"archive_sha256_hex": manifest.Payload.ArchiveSHA256Hex,
+	}
+	if actualCiphertextSHA256Hex != "" {
+		rel["ciphertext_sha256_hex"] = actualCiphertextSHA256Hex
+	}
+
 	var out spec.SignedLeaseResponse
 	err = c.doJSON(http.MethodPost, "/runtime/activate", map[string]any{
 		"license_key":  licenseKey,
 		"challenge_id": ch.ChallengeID,
 		"nonce_b64":    ch.NonceB64,
 		"installation": map[string]any{
-			"hostname":               hostname,
-			"os":                     runtime.GOOS,
-			"arch":                   runtime.GOARCH,
+			"hostname":                hostname,
+			"os":                      runtime.GOOS,
+			"arch":                    runtime.GOARCH,
 			"auth_pubkey_ed25519_b64": id.AuthPubB64,
 			"seal_pubkey_x25519_b64":  id.SealPubB64,
-			"runtime_version":        runtimeVersion,
-			"signature_b64":          sig,
+			"runtime_version":         runtimeVersion,
+			"signature_b64":           sig,
 		},
-		"release": map[string]any{
-			"project_id":      manifest.ProjectID,
-			"release_id":      manifest.ReleaseID,
-			"sequence_number": manifest.SequenceNumber,
-		},
+		"release": rel,
 	}, &out)
 	return &out, err
 }
 
-func (c *Client) Renew(installationID string, id *identity.Identity, manifest *spec.Manifest) (*spec.SignedLeaseResponse, error) {
+func (c *Client) Renew(installationID string, id *identity.Identity, manifest *spec.Manifest, actualCiphertextSHA256Hex string) (*spec.SignedLeaseResponse, error) {
 	ch, err := c.RequestChallenge(id.Fingerprint(), "renew")
 	if err != nil {
 		return nil, err
 	}
 	sig := id.SignChallenge(ch.ChallengeID, ch.NonceB64, manifest.ReleaseID, manifest.ProjectID)
+
+	rel := map[string]any{
+		"project_id":         manifest.ProjectID,
+		"release_id":         manifest.ReleaseID,
+		"sequence_number":    manifest.SequenceNumber,
+		"archive_sha256_hex": manifest.Payload.ArchiveSHA256Hex,
+	}
+	if actualCiphertextSHA256Hex != "" {
+		rel["ciphertext_sha256_hex"] = actualCiphertextSHA256Hex
+	}
 
 	var out spec.SignedLeaseResponse
 	err = c.doJSON(http.MethodPost, "/runtime/leases/renew", map[string]any{
@@ -218,11 +351,7 @@ func (c *Client) Renew(installationID string, id *identity.Identity, manifest *s
 		"challenge_id":    ch.ChallengeID,
 		"nonce_b64":       ch.NonceB64,
 		"signature_b64":   sig,
-		"release": map[string]any{
-			"project_id":      manifest.ProjectID,
-			"release_id":      manifest.ReleaseID,
-			"sequence_number": manifest.SequenceNumber,
-		},
+		"release":         rel,
 	}, &out)
 	return &out, err
 }
@@ -232,7 +361,23 @@ func (c *Client) Heartbeat(installationID string, id *identity.Identity, manifes
 	if err != nil {
 		return nil, err
 	}
-	sig := id.SignChallenge(ch.ChallengeID, ch.NonceB64, manifest.ReleaseID, manifest.ProjectID)
+	if listenAddr == "" {
+		listenAddr = spec.DefaultListenAddr
+	}
+	sig, err := id.SignHeartbeat(identity.HeartbeatCanonicalPayload{
+		ChallengeID:    ch.ChallengeID,
+		ErrorCode:      errCode,
+		InstallationID: installationID,
+		ListenAddr:     listenAddr,
+		NonceB64:       ch.NonceB64,
+		ProjectID:      manifest.ProjectID,
+		ReleaseID:      manifest.ReleaseID,
+		State:          state,
+		UptimeSeconds:  uptimeSec,
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	var out HeartbeatResponse
 	err = c.doJSON(http.MethodPost, "/runtime/heartbeat", map[string]any{

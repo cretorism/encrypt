@@ -33,11 +33,12 @@ type Header struct {
 }
 
 type ParsedArtifact struct {
-	Path        string
-	Header      Header
-	Manifest    spec.Manifest
-	ManifestJCS []byte
-	Signature   []byte
+	Path                        string
+	Header                      Header
+	Manifest                    spec.Manifest
+	ManifestJCS                 []byte
+	Signature                   []byte
+	VerifiedCiphertextSHA256Hex string
 }
 
 func DecodeHeader(buf [spec.FixedHeaderSize]byte) (Header, error) {
@@ -150,12 +151,27 @@ func OpenAndVerify(artifactPath string, trust *spec.TrustBundle) (*ParsedArtifac
 		return nil, errors.New("manifest Ed25519 signature verification failed")
 	}
 
+	// Hash actual encrypted payload bytes on disk before contacting the licensing server.
+	ctHasher := sha256.New()
+	copied, err := io.Copy(ctHasher, f)
+	if err != nil {
+		return nil, fmt.Errorf("failed reading artifact payload: %w", err)
+	}
+	if uint64(copied) != hdr.PayloadLen {
+		return nil, errors.New("artifact payload truncated during digest verification")
+	}
+	actualCiphertextHex := hex.EncodeToString(ctHasher.Sum(nil))
+	if manifest.Payload.CiphertextSHA256Hex != "" && actualCiphertextHex != manifest.Payload.CiphertextSHA256Hex {
+		return nil, errors.New("artifact ciphertext SHA-256 mismatch (file corrupted or tampered)")
+	}
+
 	return &ParsedArtifact{
-		Path:        artifactPath,
-		Header:      hdr,
-		Manifest:    manifest,
-		ManifestJCS: manifestJCS,
-		Signature:   sig,
+		Path:                        artifactPath,
+		Header:                      hdr,
+		Manifest:                    manifest,
+		ManifestJCS:                 manifestJCS,
+		Signature:                   sig,
+		VerifiedCiphertextSHA256Hex: actualCiphertextHex,
 	}, nil
 }
 

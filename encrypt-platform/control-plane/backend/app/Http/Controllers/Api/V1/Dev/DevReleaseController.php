@@ -9,6 +9,7 @@ use App\Models\SigningKey;
 use App\Services\AuditLogger;
 use App\Services\CanonicalJson;
 use App\Services\CryptoEnvelopeService;
+use App\Services\ManifestValidator;
 use App\Support\ApiError;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -19,6 +20,7 @@ class DevReleaseController
     public function __construct(
         private readonly CryptoEnvelopeService $crypto,
         private readonly AuditLogger $audit,
+        private readonly ManifestValidator $validator,
     ) {}
 
     public function projects(): JsonResponse
@@ -65,28 +67,47 @@ class DevReleaseController
 
     public function storeRelease(Request $request): JsonResponse
     {
-        $data = $request->validate([
-            'manifest' => ['required', 'array'],
-            'manifest_signature_b64' => ['required', 'string', 'max:128'],
-        ]);
-
-        $manifest = $data['manifest'];
-        foreach (['spec_version', 'release_id', 'project_id', 'release_version', 'sequence_number', 'payload', 'envelope', 'signing'] as $requiredKey) {
-            if (! array_key_exists($requiredKey, $manifest)) {
-                return ApiError::make('INVALID_REQUEST', "Manifest missing required field: {$requiredKey}.", 400, $request);
-            }
+        $rawBody = (string) $request->getContent();
+        try {
+            $decoded = json_decode($rawBody, false, 64, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return ApiError::make('INVALID_REQUEST', 'Request body must be valid JSON.', 400, $request);
         }
 
-        if ($manifest['spec_version'] !== '1.0') {
-            return ApiError::make('INVALID_REQUEST', 'Unsupported manifest spec_version.', 400, $request);
+        if (! ($decoded instanceof \stdClass)) {
+            return ApiError::make('INVALID_REQUEST', 'Request body must be a JSON object.', 400, $request);
+        }
+        if (! property_exists($decoded, 'manifest')) {
+            return ApiError::make('INVALID_REQUEST', 'Request body is missing required field "manifest".', 400, $request);
+        }
+        if (! property_exists($decoded, 'manifest_signature_b64') || ! is_string($decoded->manifest_signature_b64) || strlen($decoded->manifest_signature_b64) > 128) {
+            return ApiError::make('INVALID_REQUEST', 'manifest_signature_b64 must be a base64 string of at most 128 characters.', 400, $request);
         }
 
-        $project = Project::where('id', $manifest['project_id'])->where('status', 'active')->first();
+        $signatureB64 = $decoded->manifest_signature_b64;
+        $rawSig = base64_decode($signatureB64, true);
+        if ($rawSig === false || base64_encode($rawSig) !== $signatureB64 || strlen($rawSig) !== 64) {
+            return ApiError::make('INVALID_REQUEST', 'manifest_signature_b64 must be canonical base64 encoding a 64-byte Ed25519 signature.', 400, $request);
+        }
+
+        $manifestObj = $decoded->manifest;
+        $schemaErrors = $this->validator->validate($manifestObj);
+        if ($schemaErrors !== []) {
+            return ApiError::make(
+                'INVALID_REQUEST',
+                'Manifest failed schema validation.',
+                400,
+                $request,
+                ['errors' => $schemaErrors],
+            );
+        }
+
+        $project = Project::where('id', $manifestObj->project_id)->where('status', 'active')->first();
         if (! $project) {
             return ApiError::make('NOT_FOUND', 'Target project does not exist or is archived.', 404, $request);
         }
 
-        $signingKeyId = (string) ($manifest['signing']['signing_key_id'] ?? '');
+        $signingKeyId = (string) $manifestObj->signing->signing_key_id;
         $signingKey = SigningKey::where('key_id', $signingKeyId)
             ->where('purpose', 'release_signing')
             ->where('status', 'active')
@@ -95,19 +116,19 @@ class DevReleaseController
             return ApiError::make('AUTH_FAILED', 'Release signing key is unknown or revoked.', 403, $request);
         }
 
-        // Verify Ed25519 signature over canonical JCS manifest with domain separator.
-        $jcs = CanonicalJson::encode($manifest);
+        // Verify Ed25519 signature over canonical JCS manifest (stdClass preserves empty `{}` vs `[]`).
+        $jcs = CanonicalJson::encode($manifestObj);
         $validSig = $this->crypto->verifyCanonicalJson(
             (string) config('encrypt.domains.manifest'),
             $jcs,
-            $data['manifest_signature_b64'],
+            $signatureB64,
             $signingKey->public_key_b64,
         );
         if (! $validSig) {
             return ApiError::make('AUTH_FAILED', 'Manifest Ed25519 signature verification failed.', 401, $request);
         }
 
-        $serverKekId = (string) ($manifest['envelope']['server_kek_id'] ?? '');
+        $serverKekId = (string) $manifestObj->envelope->server_kek_id;
         $kekExists = SigningKey::where('key_id', $serverKekId)
             ->where('purpose', 'server_kek')
             ->where('status', 'active')
@@ -116,9 +137,9 @@ class DevReleaseController
             return ApiError::make('INVALID_REQUEST', 'Referenced server_kek_id is not active.', 400, $request);
         }
 
-        $releaseId = (string) $manifest['release_id'];
-        $sequence = (int) $manifest['sequence_number'];
-        $version = (string) $manifest['release_version'];
+        $releaseId = (string) $manifestObj->release_id;
+        $sequence = (int) $manifestObj->sequence_number;
+        $version = (string) $manifestObj->release_version;
 
         $conflict = Release::where('id', $releaseId)
             ->orWhere(fn ($q) => $q->where('project_id', $project->id)->where('sequence_number', $sequence))
@@ -128,7 +149,7 @@ class DevReleaseController
             return ApiError::make('RELEASE_ALREADY_EXISTS', 'A release with that ID, version, or sequence number already exists.', 409, $request);
         }
 
-        $release = DB::transaction(function () use ($request, $releaseId, $project, $version, $sequence, $jcs, $data, $signingKeyId, $manifest, $serverKekId) {
+        $release = DB::transaction(function () use ($request, $releaseId, $project, $version, $sequence, $jcs, $signatureB64, $signingKeyId, $manifestObj, $serverKekId) {
             $created = Release::create([
                 'id' => $releaseId,
                 'project_id' => $project->id,
@@ -136,10 +157,10 @@ class DevReleaseController
                 'sequence_number' => $sequence,
                 'spec_version' => '1.0',
                 'manifest_json' => $jcs,
-                'manifest_signature_b64' => $data['manifest_signature_b64'],
+                'manifest_signature_b64' => $signatureB64,
                 'signing_key_id' => $signingKeyId,
-                'archive_sha256_hex' => (string) ($manifest['payload']['archive_sha256_hex'] ?? ''),
-                'archive_size_bytes' => (int) ($manifest['payload']['archive_size_bytes'] ?? 0),
+                'archive_sha256_hex' => (string) $manifestObj->payload->archive_sha256_hex,
+                'archive_size_bytes' => (int) $manifestObj->payload->archive_size_bytes,
                 'status' => 'active',
                 'created_by_user_id' => $request->user()?->id,
                 'created_at' => now()->utc(),
@@ -148,20 +169,25 @@ class DevReleaseController
             ReleaseKey::create([
                 'release_id' => $created->id,
                 'server_kek_id' => $serverKekId,
-                'scheme' => (string) ($manifest['envelope']['scheme'] ?? 'X25519-HKDF-SHA256-AES-256-GCM'),
-                'ephemeral_pubkey_b64' => (string) ($manifest['envelope']['ephemeral_pubkey_b64'] ?? ''),
-                'wrapped_dek_b64' => (string) ($manifest['envelope']['wrapped_dek_b64'] ?? ''),
+                'scheme' => (string) $manifestObj->envelope->scheme,
+                'ephemeral_pubkey_b64' => (string) $manifestObj->envelope->ephemeral_pubkey_b64,
+                'wrapped_dek_b64' => (string) $manifestObj->envelope->wrapped_dek_b64,
                 'created_at' => now()->utc(),
             ]);
 
             return $created;
         });
 
+        $allowSecrets = property_exists($manifestObj, 'metadata')
+            && $manifestObj->metadata instanceof \stdClass
+            && property_exists($manifestObj->metadata, 'allow_secrets')
+            && $manifestObj->metadata->allow_secrets === true;
         $this->audit->record('cli', $request->user()?->id, 'release.registered', 'release', $release->id, [
             'project_id' => $project->id,
             'version' => $version,
             'sequence_number' => $sequence,
             'signing_key_id' => $signingKeyId,
+            'allow_secrets' => $allowSecrets,
         ], $request);
 
         return response()->json([

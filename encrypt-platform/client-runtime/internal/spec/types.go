@@ -20,6 +20,7 @@ const (
 	LeaseSignDomain     = "ENCRYPT-PLATFORM-LEASE-V1\x00"
 	TrustSignDomain     = "ENCRYPT-PLATFORM-TRUST-V1\x00"
 	ChallengeSignDomain = "ENCRYPT-PLATFORM-CHALLENGE-V1\x00"
+	HeartbeatSignDomain = "ENCRYPT-PLATFORM-HEARTBEAT-V1\x00"
 	EnvelopeHKDFInfo    = "ENCRYPT-PLATFORM-ENVELOPE-V1"
 	EnvelopeScheme      = "X25519-HKDF-SHA256-AES-256-GCM"
 )

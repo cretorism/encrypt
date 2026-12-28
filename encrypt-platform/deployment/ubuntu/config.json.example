@@ -1,0 +1,18 @@
+{
+  "server_url": "https://license.example.com",
+  "listen_addr": "127.0.0.1:18080",
+  "max_tmpfs_mb": 512,
+  "docker_socket": "/run/encrypt-platform/docker.sock",
+  "docker_data_root": "/var/lib/encrypt-platform/dockerd",
+  "runtime_image": "encrypt-platform/php-runtime:8.3-v1",
+  "data_root": "/var/lib/encrypt-platform/data",
+  "run_root": "/run/encrypt-platform",
+  "identity_dir": "/etc/encrypt-platform/identity",
+  "trust_path": "/etc/encrypt-platform/trust.json",
+  "lease_dir": "/var/lib/encrypt-platform/leases",
+  "state_dir": "/var/lib/encrypt-platform/state",
+  "artifact_dir": "/var/lib/encrypt-platform/artifacts",
+  "heartbeat_interval": "6h",
+  "renew_check_interval": "1h",
+  "allow_insecure_http": false
+}

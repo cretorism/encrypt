@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -47,11 +48,27 @@ type apiErrorEnvelope struct {
 	} `json:"error"`
 }
 
-func NewClient(serverURL, token string) (*Client, error) {
+func isLoopbackHost(host string) bool {
+	h := host
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		h = parsedHost
+	}
+	h = strings.Trim(strings.ToLower(h), "[]")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func NewClient(serverURL, token string, allowInsecureHTTP bool) (*Client, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(serverURL), "/")
 	parsed, err := url.Parse(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return nil, fmt.Errorf("invalid server URL (must use http:// or https://): %s", serverURL)
+	}
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Host) && !allowInsecureHTTP {
+		return nil, fmt.Errorf("refusing insecure http:// URL %q for non-loopback host (use https:// or explicitly pass --allow-insecure-http for development)", serverURL)
 	}
 	return &Client{
 		BaseURL: trimmed + "/api/v1",

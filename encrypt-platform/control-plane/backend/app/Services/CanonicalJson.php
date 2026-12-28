@@ -2,10 +2,15 @@
 
 namespace App\Services;
 
+use stdClass;
+
 /**
  * Deterministic canonical JSON encoding (RFC 8785-compatible for manifest,
- * lease, and trust-bundle payloads using strings, integers, booleans, arrays,
- * and nested objects).
+ * lease, heartbeat, and trust-bundle payloads using strings, integers,
+ * booleans, arrays, and nested objects).
+ *
+ * Preserves stdClass as JSON objects (so empty `{}` never degrades to `[]`)
+ * while sorting object keys deterministically in UTF-8/ASCII byte order.
  */
 final class CanonicalJson
 {
@@ -21,6 +26,17 @@ final class CanonicalJson
 
     private static function sortRecursive(mixed $value): mixed
     {
+        if ($value instanceof stdClass) {
+            $props = get_object_vars($value);
+            ksort($props, SORT_STRING);
+            $sorted = new stdClass;
+            foreach ($props as $key => $item) {
+                $sorted->{$key} = self::sortRecursive($item);
+            }
+
+            return $sorted;
+        }
+
         if (! is_array($value)) {
             return $value;
         }
@@ -30,10 +46,11 @@ final class CanonicalJson
         }
 
         ksort($value, SORT_STRING);
+        $sorted = new stdClass;
         foreach ($value as $key => $item) {
-            $value[$key] = self::sortRecursive($item);
+            $sorted->{(string) $key} = self::sortRecursive($item);
         }
 
-        return $value;
+        return $sorted;
     }
 }

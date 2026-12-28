@@ -41,6 +41,27 @@ func (id *Identity) SignChallenge(challengeID, nonceB64, releaseID, projectID st
 	return base64.StdEncoding.EncodeToString(sig)
 }
 
+// HeartbeatCanonicalPayload matches RuntimeLicensingController::heartbeat byte-for-byte.
+type HeartbeatCanonicalPayload struct {
+	ChallengeID    string `json:"challenge_id"`
+	ErrorCode      string `json:"error_code"`
+	InstallationID string `json:"installation_id"`
+	ListenAddr     string `json:"listen_addr"`
+	NonceB64       string `json:"nonce_b64"`
+	ProjectID      string `json:"project_id"`
+	ReleaseID      string `json:"release_id"`
+	State          string `json:"state"`
+	UptimeSeconds  int64  `json:"uptime_seconds"`
+}
+
+func (id *Identity) SignHeartbeat(payload HeartbeatCanonicalPayload) (string, error) {
+	jcs, err := crypto.CanonicalJSON(payload)
+	if err != nil {
+		return "", err
+	}
+	return crypto.SignCanonicalJSON(spec.HeartbeatSignDomain, jcs, id.AuthPriv), nil
+}
+
 func Ensure(dir string) (*Identity, bool, error) {
 	authPrivPath := filepath.Join(dir, "auth_ed25519.key")
 	authPubPath := filepath.Join(dir, "auth_ed25519.pub")

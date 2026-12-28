@@ -20,6 +20,7 @@ return [
         'lease' => "ENCRYPT-PLATFORM-LEASE-V1\x00",
         'trust' => "ENCRYPT-PLATFORM-TRUST-V1\x00",
         'challenge' => "ENCRYPT-PLATFORM-CHALLENGE-V1\x00",
+        'heartbeat' => "ENCRYPT-PLATFORM-HEARTBEAT-V1\x00",
         'hkdf_info' => 'ENCRYPT-PLATFORM-ENVELOPE-V1',
         'envelope_scheme' => 'X25519-HKDF-SHA256-AES-256-GCM',
     ],

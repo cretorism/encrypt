@@ -40,6 +40,7 @@ type Config struct {
 	ArtifactDir        string `json:"artifact_dir"`
 	HeartbeatInterval  string `json:"heartbeat_interval"`
 	RenewCheckInterval string `json:"renew_check_interval"`
+	AllowInsecureHTTP  bool   `json:"allow_insecure_http,omitempty"`
 }
 
 func Default() *Config {
@@ -100,6 +101,11 @@ func Load(path string) (*Config, error) {
 	}
 	if v := os.Getenv("ENCRYPT_RENEW_CHECK_INTERVAL"); v != "" {
 		cfg.RenewCheckInterval = v
+	}
+	if v := os.Getenv("ENCRYPT_ALLOW_INSECURE_HTTP"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.AllowInsecureHTTP = b
+		}
 	}
 	return cfg, nil
 }

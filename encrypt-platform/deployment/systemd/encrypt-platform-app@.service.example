@@ -6,9 +6,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-EnvironmentFile=/etc/encrypt-platform/config.env
-ExecStart=/usr/local/bin/encrypt_platform daemon --artifact /var/lib/encrypt-platform/artifacts/%i.secure
-ExecStop=/usr/local/bin/encrypt_platform stop --slug %i
+# Optional environment overrides (primary config is /etc/encrypt-platform/config.json)
+EnvironmentFile=-/etc/encrypt-platform/overrides.env
+ExecStart=/usr/local/bin/encrypt_platform daemon --config /etc/encrypt-platform/config.json --artifact /var/lib/encrypt-platform/artifacts/%i.secure
+ExecStop=/usr/local/bin/encrypt_platform stop --config /etc/encrypt-platform/config.json --slug %i
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=45

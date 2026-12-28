@@ -86,6 +86,15 @@ func VerifyCanonicalJSONBytes(domain string, jcsBytes, sig []byte, pubB64 string
 	return ed25519.Verify(ed25519.PublicKey(pub), msg, sig)
 }
 
+func SignCanonicalJSON(domain string, jcsBytes []byte, priv ed25519.PrivateKey) string {
+	digest := sha256.Sum256(jcsBytes)
+	msg := make([]byte, 0, len(domain)+len(digest))
+	msg = append(msg, domain...)
+	msg = append(msg, digest[:]...)
+	sig := ed25519.Sign(priv, msg)
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
 func hkdfSHA256(ikm, salt, info []byte, length int) ([]byte, error) {
 	if length <= 0 || length > 255*sha256.Size {
 		return nil, errors.New("invalid HKDF output length")

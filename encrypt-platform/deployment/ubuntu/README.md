@@ -8,6 +8,8 @@ Route the client's public domain to `http://127.0.0.1:18080` in the client's exi
 
 ## Key Paths
 - Binary: `/usr/local/bin/encrypt_platform`
-- Config & identity keys: `/etc/encrypt-platform/` (`0700`)
+- Primary runtime config: `/etc/encrypt-platform/config.json` (`0600`, written by `encrypt_platform install`; template: `config.json.example`)
+- Optional systemd env overrides: `/etc/encrypt-platform/overrides.env` (`0600`, template: `env.runtime.example`)
+- Trust bundle & identity keys: `/etc/encrypt-platform/trust.json`, `/etc/encrypt-platform/identity/` (`0700`)
 - Volatile RAM tmpfs & isolated socket: `/run/encrypt-platform/` (`0700`)
 - Persistent data, leases & isolated Docker root: `/var/lib/encrypt-platform/`

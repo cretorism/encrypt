@@ -117,6 +117,7 @@ func cmdLogin(args []string) (int, error) {
 	token := fs.String("token", "", "Scoped developer CLI Sanctum token (or pass via ENCRYPT_CLI_TOKEN)")
 	keyID := fs.String("signing-key-id", "", "Default registered Ed25519 release signing key ID")
 	keyPath := fs.String("signing-key", "", "Default path to release_ed25519.key")
+	allowHTTP := fs.Bool("allow-insecure-http", false, "DEVELOPMENT ONLY: allow non-loopback http:// Control Plane URL")
 	if err := fs.Parse(args); err != nil {
 		return spec.ExitUsage, err
 	}
@@ -139,7 +140,11 @@ func cmdLogin(args []string) (int, error) {
 		return spec.ExitUsage, errors.New("CLI token cannot be empty")
 	}
 
-	client, err := api.NewClient(*serverURL, tok)
+	insecure := *allowHTTP || os.Getenv("ENCRYPT_ALLOW_INSECURE_HTTP") == "1"
+	if insecure && strings.HasPrefix(strings.ToLower(*serverURL), "http://") {
+		fmt.Fprintln(os.Stderr, "WARNING: insecure http:// enabled for developer CLI login. Do NOT use in production.")
+	}
+	client, err := api.NewClient(*serverURL, tok, insecure)
 	if err != nil {
 		return spec.ExitUsage, err
 	}
@@ -148,10 +153,11 @@ func cmdLogin(args []string) (int, error) {
 		return spec.ExitNetwork, fmt.Errorf("failed to verify token against control plane: %w", err)
 	}
 	if err := config.SaveCLIConfig(&config.CLIConfig{
-		ServerURL:    strings.TrimRight(*serverURL, "/"),
-		Token:        tok,
-		SigningKeyID: *keyID,
-		SigningKey:   *keyPath,
+		ServerURL:         strings.TrimRight(*serverURL, "/"),
+		Token:             tok,
+		SigningKeyID:      *keyID,
+		SigningKey:        *keyPath,
+		AllowInsecureHTTP: insecure,
 	}); err != nil {
 		return spec.ExitGeneral, err
 	}
@@ -210,7 +216,8 @@ func cmdBuild(args []string) (int, error) {
 	keyID := fs.String("signing-key-id", "", "Registered Ed25519 release signing key ID")
 	keyPath := fs.String("signing-key", "", "Path to Ed25519 release signing private key")
 	tmpfsMB := fs.Int("tmpfs-mb", 0, "Recommended RAM tmpfs size in MB")
-	allowSecrets := fs.Bool("allow-secrets", false, "Bypass secret file detection (not recommended)")
+	allowSecrets := fs.Bool("allow-secrets", false, "Bypass secret file detection (recorded as a warning in signed manifest metadata)")
+	allowHTTP := fs.Bool("allow-insecure-http", false, "DEVELOPMENT ONLY: allow non-loopback http:// Control Plane URL")
 	publish := fs.Bool("publish", false, "Immediately register release manifest & sealed DEK with Control Plane")
 	if err := fs.Parse(args[1:]); err != nil {
 		return spec.ExitUsage, err
@@ -257,7 +264,11 @@ func cmdBuild(args []string) (int, error) {
 
 	var apiClient *api.Client
 	if cliCfg != nil && cliCfg.ServerURL != "" && cliCfg.Token != "" {
-		apiClient, _ = api.NewClient(cliCfg.ServerURL, cliCfg.Token)
+		insecure := *allowHTTP || cliCfg.AllowInsecureHTTP || os.Getenv("ENCRYPT_ALLOW_INSECURE_HTTP") == "1"
+		apiClient, err = api.NewClient(cliCfg.ServerURL, cliCfg.Token, insecure)
+		if err != nil {
+			return spec.ExitUsage, err
+		}
 	}
 
 	if (*kekID == "" || *kekPub == "") && apiClient != nil {
@@ -280,8 +291,14 @@ func cmdBuild(args []string) (int, error) {
 				*projectID = seqResp.ProjectID
 			}
 		} else {
-			*seq = 1
+			return spec.ExitUsage, errors.New("--sequence <n> is required for offline builds (or run `encrypt login` to fetch the next monotonic sequence from the Control Plane)")
 		}
+	}
+	if *seq < 1 {
+		return spec.ExitUsage, errors.New("--sequence must be >= 1")
+	}
+	if *allowSecrets {
+		fmt.Fprintln(os.Stderr, "WARNING: --allow-secrets enabled. Secret file exclusion checks are bypassed and this warning will be recorded in the signed manifest metadata.")
 	}
 
 	if *projectID == "" {
@@ -390,18 +407,24 @@ func cmdVerify(args []string) (int, error) {
 }
 
 func cmdPublish(args []string) (int, error) {
-	if len(args) < 1 {
+	fs := flag.NewFlagSet("publish", flag.ContinueOnError)
+	allowHTTP := fs.Bool("allow-insecure-http", false, "DEVELOPMENT ONLY: allow non-loopback http:// Control Plane URL")
+	if err := fs.Parse(args); err != nil {
+		return spec.ExitUsage, err
+	}
+	if fs.NArg() < 1 {
 		return spec.ExitUsage, errors.New("artifact.secure path is required")
 	}
 	cliCfg, err := config.LoadCLIConfig()
 	if err != nil {
 		return spec.ExitUsage, errors.New("not logged in; run `encrypt login --server <url>` first")
 	}
-	verified, err := artifact.ReadAndVerify(args[0], "")
+	verified, err := artifact.ReadAndVerify(fs.Arg(0), "")
 	if err != nil {
 		return spec.ExitArtifactInvalid, err
 	}
-	client, err := api.NewClient(cliCfg.ServerURL, cliCfg.Token)
+	insecure := *allowHTTP || cliCfg.AllowInsecureHTTP || os.Getenv("ENCRYPT_ALLOW_INSECURE_HTTP") == "1"
+	client, err := api.NewClient(cliCfg.ServerURL, cliCfg.Token, insecure)
 	if err != nil {
 		return spec.ExitUsage, err
 	}

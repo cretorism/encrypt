@@ -288,10 +288,7 @@ func Build(opts BuildOptions) (*BuildResult, error) {
 			Algorithm:    "Ed25519",
 			SigningKeyID: opts.SigningKeyID,
 		},
-		Metadata: map[string]any{
-			"builder_version": opts.BuilderVersion,
-			"target_arch":     "linux/amd64",
-		},
+		Metadata: buildManifestMetadata(opts.BuilderVersion, opts.AllowSecrets),
 	}
 
 	manifestJCS, err := crypto.CanonicalJSON(manifest)
@@ -432,8 +429,8 @@ func ReadAndVerify(artifactPath, pubKeyB64 string) (*VerifiedArtifact, error) {
 	if err := json.Unmarshal(manifestJCS, &manifest); err != nil {
 		return nil, fmt.Errorf("failed to parse manifest: %w", err)
 	}
-	if manifest.Encryption.TotalChunks != hdr.TotalChunks {
-		return nil, errors.New("header total_chunks does not match manifest")
+	if err := validateManifestEnvelope(&manifest, hdr.TotalChunks); err != nil {
+		return nil, err
 	}
 
 	if pubKeyB64 != "" {
@@ -464,4 +461,29 @@ func ReadAndVerify(artifactPath, pubKeyB64 string) (*VerifiedArtifact, error) {
 		ManifestJCS: manifestJCS,
 		Signature:   sig,
 	}, nil
+}
+
+func validateManifestEnvelope(manifest *spec.Manifest, headerTotalChunks uint64) error {
+	if manifest.SpecVersion != spec.ManifestSpecVersion {
+		return fmt.Errorf("unsupported manifest spec_version: %q (supported: %s)", manifest.SpecVersion, spec.ManifestSpecVersion)
+	}
+	if !spec.IsSupportedAppType(manifest.App.Type) {
+		return fmt.Errorf("unsupported app type: %q", manifest.App.Type)
+	}
+	if manifest.Encryption.TotalChunks != headerTotalChunks {
+		return errors.New("header total_chunks does not match manifest")
+	}
+	return nil
+}
+
+func buildManifestMetadata(builderVersion string, allowSecrets bool) map[string]any {
+	meta := map[string]any{
+		"builder_version": builderVersion,
+		"target_arch":     "linux/amd64",
+	}
+	if allowSecrets {
+		meta["allow_secrets"] = true
+		meta["security_warnings"] = []string{"secret_file_checks_bypassed"}
+	}
+	return meta
 }

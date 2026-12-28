@@ -8,10 +8,11 @@ import (
 )
 
 type CLIConfig struct {
-	ServerURL    string `json:"server_url"`
-	Token        string `json:"token"`
-	SigningKeyID string `json:"signing_key_id,omitempty"`
-	SigningKey   string `json:"signing_key_path,omitempty"`
+	ServerURL         string `json:"server_url"`
+	Token             string `json:"token"`
+	SigningKeyID      string `json:"signing_key_id,omitempty"`
+	SigningKey        string `json:"signing_key_path,omitempty"`
+	AllowInsecureHTTP bool   `json:"allow_insecure_http,omitempty"`
 }
 
 type ProjectConfig struct {

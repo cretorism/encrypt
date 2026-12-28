@@ -6,6 +6,7 @@ use App\Models\Lease;
 use App\Models\License;
 use App\Services\AuditLogger;
 use App\Services\LicenseKeyService;
+use App\Support\ApiError;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -128,14 +129,7 @@ class LicenseController
     public function activate(Request $request, License $license): JsonResponse
     {
         if ($license->status === 'revoked') {
-            return response()->json([
-                'error' => [
-                    'code' => 'LICENSE_REVOKED',
-                    'message' => 'A permanently revoked license cannot be reactivated.',
-                    'request_id' => (string) $request->attributes->get('request_id', ''),
-                    'details' => (object) [],
-                ],
-            ], 409);
+            return ApiError::make('LICENSE_REVOKED', 'A permanently revoked license cannot be reactivated.', 409, $request);
         }
 
         $license->update(['status' => 'active']);

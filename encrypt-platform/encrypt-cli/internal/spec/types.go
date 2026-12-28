@@ -23,6 +23,18 @@ const (
 	EnvelopeScheme      = "X25519-HKDF-SHA256-AES-256-GCM"
 )
 
+// SupportedAppTypes mirrors artifact-spec/v1/manifest.schema.json properties.app.properties.type.enum.
+var SupportedAppTypes = []string{"laravel"}
+
+func IsSupportedAppType(appType string) bool {
+	for _, allowed := range SupportedAppTypes {
+		if appType == allowed {
+			return true
+		}
+	}
+	return false
+}
+
 // Exit codes shared across encrypt and encrypt_platform executables.
 const (
 	ExitOK               = 0
