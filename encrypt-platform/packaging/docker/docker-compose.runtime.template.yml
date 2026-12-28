@@ -1,0 +1,47 @@
+# Reference isolated runtime compose template (Stage 5).
+# IMPORTANT: Executed against DOCKER_HOST=unix:///run/encrypt-platform/docker.sock
+# so the client VPS's existing Docker daemon and containers remain untouched.
+
+name: encp_${PROJECT_SLUG}
+
+services:
+  app:
+    image: encrypt-platform/php-runtime:8.3-v1
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # STRICTLY localhost only — Cloudflare Tunnel routes public domain here.
+      - "127.0.0.1:18080:8080"
+    volumes:
+      # Decrypted Laravel application code residing on RAM-backed tmpfs (READ-ONLY)
+      - type: bind
+        source: /run/encrypt-platform/apps/${PROJECT_SLUG}/app
+        target: /var/www/app
+        read_only: true
+      # Persistent application data stored on client VPS 3 TB disk (READ-WRITE)
+      - type: bind
+        source: /var/lib/encrypt-platform/data/${PROJECT_SLUG}/storage/app
+        target: /var/www/app/storage/app
+      - type: bind
+        source: /var/lib/encrypt-platform/data/${PROJECT_SLUG}/storage/logs
+        target: /var/www/app/storage/logs
+      - type: bind
+        source: /var/lib/encrypt-platform/data/${PROJECT_SLUG}/.env
+        target: /var/www/app/.env
+        read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /run:size=16m
+      - /var/www/app/bootstrap/cache:size=32m
+      - /var/www/app/storage/framework/cache:size=64m
+      - /var/www/app/storage/framework/sessions:size=32m
+      - /var/www/app/storage/framework/views:size=64m
+    mem_limit: 1024m
+    cpus: "1.5"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/up"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

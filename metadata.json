@@ -1,0 +1,6 @@
+{
+  "name": "Encrypt Platform",
+  "description": "Standalone Licensing & Application Protection System — Stage 1 Architecture & Repository Foundation",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

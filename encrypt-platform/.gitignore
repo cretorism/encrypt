@@ -1,0 +1,43 @@
+# Environment & secrets (NEVER commit real values)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+trust.local.json
+
+# Generated artifacts & runtime data
+*.secure
+*.lease.json
+*.state.json
+dist/
+build/
+bin/
+tmp/
+*.zip
+*.tar.gz
+
+# Control plane backend (Laravel)
+control-plane/backend/vendor/
+control-plane/backend/storage/*.key
+control-plane/backend/storage/logs/*
+control-plane/backend/database/*.sqlite
+control-plane/backend/database/*.sqlite-wal
+control-plane/backend/database/*.sqlite-shm
+control-plane/backend/bootstrap/cache/*.php
+
+# Control plane frontend (React)
+control-plane/frontend/node_modules/
+control-plane/frontend/dist/
+
+# Go build caches
+encrypt-cli/bin/
+client-runtime/bin/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

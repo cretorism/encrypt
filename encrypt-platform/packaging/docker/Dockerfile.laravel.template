@@ -1,0 +1,33 @@
+# Reference runtime image template (no application source or secrets baked in).
+# Stage 5 mounts decrypted Laravel code read-only from RAM tmpfs into /var/www/app.
+FROM php:8.3-fpm-alpine
+
+RUN apk add --no-cache \
+      nginx \
+      supervisor \
+      icu-dev \
+      libzip-dev \
+      libpng-dev \
+      libjpeg-turbo-dev \
+      freetype-dev \
+      oniguruma-dev \
+      sqlite-dev \
+      curl \
+    && docker-php-ext-configure gd --with-freetype --with-jpeg \
+    && docker-php-ext-install -j$(nproc) \
+      bcmath \
+      gd \
+      intl \
+      mbstring \
+      opcache \
+      pdo \
+      pdo_mysql \
+      pdo_sqlite \
+      zip
+
+WORKDIR /var/www/app
+EXPOSE 8080
+
+# Stage 5 supplies minimal nginx/php-fpm configs listening on 8080 inside the container,
+# mapped exclusively to 127.0.0.1:18080 on the host.
+CMD ["supervisord", "-c", "/etc/encrypt-runtime/supervisord.conf"]

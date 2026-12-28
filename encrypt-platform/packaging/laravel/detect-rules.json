@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "framework": "laravel",
+  "required_markers": [
+    "artisan",
+    "composer.json",
+    "public/index.php",
+    "bootstrap/app.php"
+  ],
+  "composer_requires_any": [
+    "laravel/framework"
+  ],
+  "default_persistent_paths": [
+    "storage/app",
+    "storage/logs",
+    ".env"
+  ],
+  "excluded_paths": [
+    ".git",
+    ".env",
+    ".env.*",
+    "node_modules",
+    "tests",
+    "storage/app/*",
+    "storage/logs/*",
+    "storage/framework/cache/*",
+    "storage/framework/sessions/*",
+    "storage/framework/views/*",
+    "*.sqlite",
+    "*.sqlite-wal",
+    "*.sqlite-shm",
+    "*.log",
+    "*.secure"
+  ],
+  "forbidden_secret_globs": [
+    "*.pem",
+    "*.key",
+    "id_rsa",
+    "id_ed25519",
+    "*.p12",
+    "*.pfx"
+  ],
+  "default_document_root": "public",
+  "default_healthcheck_path": "/up",
+  "default_tmpfs_mb": 512,
+  "default_listen_port": 18080
+}

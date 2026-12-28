@@ -1,0 +1,11 @@
+# Snippet to add to your existing DietPi /etc/cloudflared/config.yml
+# Do NOT replace existing tunnel credentials or unrelated ingress rules.
+
+ingress:
+  - hostname: license.example.com
+    service: http://127.0.0.1:8080
+    originRequest:
+      noTLSVerify: false
+      connectTimeout: 10s
+  # Keep your existing rules above/below and end with:
+  - service: http_status:404

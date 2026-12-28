@@ -1,0 +1,20 @@
+[Unit]
+Description=Encrypt Platform Control Plane Queue Worker (DietPi)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/encrypt-control-plane/backend
+ExecStart=/usr/bin/php artisan queue:work database --sleep=3 --tries=3 --max-time=3600
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/encrypt-control-plane /opt/encrypt-control-plane/backend/storage
+
+[Install]
+WantedBy=multi-user.target

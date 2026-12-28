@@ -1,0 +1,153 @@
+openapi: 3.1.0
+info:
+  title: Encrypt Platform Licensing & Control Plane API
+  version: 1.0.0-draft
+  description: Standalone licensing, release envelope custody, and 14-day renewable lease API.
+servers:
+  - url: https://license.example.com/api/v1
+    description: Production Control Plane behind Cloudflare Tunnel
+  - url: http://127.0.0.1:8000/api/v1
+    description: Local Laravel development server
+paths:
+  /public/trust-bundle:
+    get:
+      summary: Fetch signed public key trust bundle
+      tags: [Public]
+      responses:
+        '200':
+          description: Signed Ed25519/X25519 trust bundle
+  /admin/auth/login:
+    post:
+      summary: Admin sign in
+      tags: [Admin Auth]
+      responses:
+        '200': { description: Authenticated }
+        '401': { description: Invalid credentials }
+  /admin/auth/logout:
+    post:
+      summary: Admin sign out
+      tags: [Admin Auth]
+      responses:
+        '204': { description: Signed out }
+  /admin/dashboard/summary:
+    get:
+      summary: Control plane overview counts
+      tags: [Admin]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Dashboard summary }
+  /admin/projects:
+    get:
+      summary: List projects
+      tags: [Admin Projects]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Paginated project list }
+    post:
+      summary: Create project
+      tags: [Admin Projects]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Project created }
+  /admin/clients:
+    get:
+      summary: List clients
+      tags: [Admin Clients]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Paginated client list }
+    post:
+      summary: Create client
+      tags: [Admin Clients]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Client created }
+  /admin/licenses:
+    get:
+      summary: List licenses
+      tags: [Admin Licenses]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Paginated license list }
+    post:
+      summary: Issue new license (plaintext key returned once)
+      tags: [Admin Licenses]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: License issued }
+  /admin/licenses/{license}/revoke:
+    post:
+      summary: Permanently revoke license
+      tags: [Admin Licenses]
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: license
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: License revoked }
+  /admin/audit-logs:
+    get:
+      summary: Query immutable audit logs
+      tags: [Admin Audits]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Paginated audit entries }
+  /dev/server-kek:
+    get:
+      summary: Fetch active Server X25519 KEK public key
+      tags: [Developer CLI]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Active KEK }
+  /dev/releases:
+    post:
+      summary: Register release manifest and sealed DEK envelope
+      tags: [Developer CLI]
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201': { description: Release registered }
+        '409': { description: Duplicate release_id or sequence_number }
+  /runtime/challenge:
+    post:
+      summary: Request single-use challenge nonce
+      tags: [Client Runtime]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [installation_fingerprint, purpose]
+              properties:
+                installation_fingerprint: { type: string }
+                purpose: { type: string, enum: [activate, renew, heartbeat] }
+      responses:
+        '200': { description: Challenge nonce issued }
+  /runtime/activate:
+    post:
+      summary: Register installation and issue initial 14-day signed lease
+      tags: [Client Runtime]
+      responses:
+        '200': { description: Signed lease and re-wrapped DEK envelope }
+        '403': { description: License/installation/release rejected }
+  /runtime/leases/renew:
+    post:
+      summary: Renew 14-day signed lease
+      tags: [Client Runtime]
+      responses:
+        '200': { description: Renewed signed lease }
+        '403': { description: Revoked or expired }
+  /runtime/heartbeat:
+    post:
+      summary: Signed deployment health check-in
+      tags: [Client Runtime]
+      responses:
+        '200': { description: Runtime directive (continue | renew_now | stop_revoke) }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Laravel Sanctum token

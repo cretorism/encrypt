@@ -1,0 +1,251 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://encrypt-platform.local/artifact-spec/v1/manifest.schema.json",
+  "title": "Encrypt Platform Artifact Manifest v1",
+  "description": "Canonical JSON (RFC 8785) manifest embedded in section 2 of a .secure artifact.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "spec_version",
+    "release_id",
+    "project_id",
+    "project_slug",
+    "release_version",
+    "sequence_number",
+    "created_at",
+    "app",
+    "payload",
+    "encryption",
+    "envelope",
+    "signing"
+  ],
+  "properties": {
+    "spec_version": {
+      "const": "1.0"
+    },
+    "release_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "project_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "project_slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}$"
+    },
+    "release_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
+    },
+    "sequence_number": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "app": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "php_version",
+        "document_root",
+        "healthcheck_path",
+        "recommended_tmpfs_mb",
+        "persistent_paths"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["laravel"]
+        },
+        "framework_version": {
+          "type": "string"
+        },
+        "php_version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+$"
+        },
+        "document_root": {
+          "type": "string",
+          "default": "public"
+        },
+        "healthcheck_path": {
+          "type": "string",
+          "default": "/up"
+        },
+        "recommended_tmpfs_mb": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 4096
+        },
+        "persistent_paths": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "requires_queue_worker": {
+          "type": "boolean",
+          "default": false
+        },
+        "requires_scheduler": {
+          "type": "boolean",
+          "default": false
+        },
+        "listen_port": {
+          "type": "integer",
+          "const": 18080
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "archive_format",
+        "compression",
+        "archive_size_bytes",
+        "archive_sha256_hex",
+        "file_count",
+        "uncompressed_size_bytes"
+      ],
+      "properties": {
+        "archive_format": {
+          "const": "tar"
+        },
+        "compression": {
+          "type": "string",
+          "enum": ["zstd", "gzip"]
+        },
+        "archive_size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "archive_sha256_hex": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "ciphertext_sha256_hex": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "file_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "uncompressed_size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "encryption": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "chunk_size_bytes",
+        "total_chunks",
+        "nonce_prefix_b64",
+        "aad_version"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "AES-256-GCM"
+        },
+        "chunk_size_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 16777216
+        },
+        "total_chunks": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nonce_prefix_b64": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 12
+        },
+        "aad_version": {
+          "const": 1
+        }
+      }
+    },
+    "envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scheme",
+        "server_kek_id",
+        "ephemeral_pubkey_b64",
+        "wrapped_dek_b64"
+      ],
+      "properties": {
+        "scheme": {
+          "const": "X25519-HKDF-SHA256-AES-256-GCM"
+        },
+        "server_kek_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ephemeral_pubkey_b64": {
+          "type": "string",
+          "minLength": 44,
+          "maxLength": 44
+        },
+        "wrapped_dek_b64": {
+          "type": "string",
+          "minLength": 80,
+          "maxLength": 128
+        },
+        "recovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "recovery_kek_id",
+            "ephemeral_pubkey_b64",
+            "wrapped_dek_b64"
+          ],
+          "properties": {
+            "recovery_kek_id": { "type": "string" },
+            "ephemeral_pubkey_b64": { "type": "string", "minLength": 44, "maxLength": 44 },
+            "wrapped_dek_b64": { "type": "string", "minLength": 80, "maxLength": 128 }
+          }
+        }
+      }
+    },
+    "signing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "algorithm",
+        "signing_key_id"
+      ],
+      "properties": {
+        "algorithm": {
+          "const": "Ed25519"
+        },
+        "signing_key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "builder_version": { "type": "string" },
+        "target_arch": { "type": "string" },
+        "notes": { "type": "string", "maxLength": 1000 }
+      }
+    }
+  }
+}

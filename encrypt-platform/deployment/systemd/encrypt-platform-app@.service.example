@@ -1,0 +1,18 @@
+[Unit]
+Description=Encrypt Platform Client Runtime (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/encrypt-platform/config.env
+ExecStart=/usr/local/bin/encrypt_platform daemon --artifact /var/lib/encrypt-platform/artifacts/%i.secure
+ExecStop=/usr/local/bin/encrypt_platform stop --slug %i
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=45
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
