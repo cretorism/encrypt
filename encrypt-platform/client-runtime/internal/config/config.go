@@ -37,10 +37,16 @@ const (
 	DefaultContainerCPUs         = "1.5"
 	DefaultContainerUID          = 10001
 	DefaultContainerGID          = 10001
-	DefaultPHPFpmMaxChildren     = 4
-	DefaultPHPMemoryLimitMB      = 128
-	DefaultPHPOpcacheMB          = 64
-	DefaultPHPRuntimeOverheadMB  = 80
+	DefaultPHPFpmMaxChildren        = 3
+	DefaultPHPMemoryLimitMB         = 128
+	DefaultPHPOpcacheMB             = 64
+	DefaultPHPRuntimeOverheadMB     = 80
+	DefaultTmpfsTmpMB               = 48
+	DefaultTmpfsRunMB               = 8
+	DefaultTmpfsBootstrapCacheMB    = 16
+	DefaultTmpfsFrameworkCacheMB    = 32
+	DefaultTmpfsFrameworkSessionsMB = 16
+	DefaultTmpfsFrameworkViewsMB    = 32
 )
 
 var (
@@ -58,10 +64,16 @@ type Config struct {
 	ContainerCPUs         string `json:"container_cpus,omitempty"`
 	ContainerUID          int    `json:"container_uid,omitempty"`
 	ContainerGID          int    `json:"container_gid,omitempty"`
-	PHPFpmMaxChildren     int    `json:"php_fpm_max_children,omitempty"`
-	PHPMemoryLimitMB      int    `json:"php_memory_limit_mb,omitempty"`
-	PHPOpcacheMB          int    `json:"php_opcache_mb,omitempty"`
-	RequireNoSwap         bool   `json:"require_no_swap,omitempty"`
+	PHPFpmMaxChildren        int    `json:"php_fpm_max_children,omitempty"`
+	PHPMemoryLimitMB         int    `json:"php_memory_limit_mb,omitempty"`
+	PHPOpcacheMB             int    `json:"php_opcache_mb,omitempty"`
+	TmpfsTmpMB               int    `json:"tmpfs_tmp_mb,omitempty"`
+	TmpfsRunMB               int    `json:"tmpfs_run_mb,omitempty"`
+	TmpfsBootstrapCacheMB    int    `json:"tmpfs_bootstrap_cache_mb,omitempty"`
+	TmpfsFrameworkCacheMB    int    `json:"tmpfs_framework_cache_mb,omitempty"`
+	TmpfsFrameworkSessionsMB int    `json:"tmpfs_framework_sessions_mb,omitempty"`
+	TmpfsFrameworkViewsMB    int    `json:"tmpfs_framework_views_mb,omitempty"`
+	RequireNoSwap            bool   `json:"require_no_swap,omitempty"`
 	DockerSocket          string `json:"docker_socket"`
 	DockerDataRoot        string `json:"docker_data_root"`
 	DockerConfigDir       string `json:"docker_config_dir,omitempty"`
@@ -92,10 +104,16 @@ func Default() *Config {
 		ContainerCPUs:         DefaultContainerCPUs,
 		ContainerUID:          DefaultContainerUID,
 		ContainerGID:          DefaultContainerGID,
-		PHPFpmMaxChildren:     DefaultPHPFpmMaxChildren,
-		PHPMemoryLimitMB:      DefaultPHPMemoryLimitMB,
-		PHPOpcacheMB:          DefaultPHPOpcacheMB,
-		RequireNoSwap:         false,
+		PHPFpmMaxChildren:        DefaultPHPFpmMaxChildren,
+		PHPMemoryLimitMB:         DefaultPHPMemoryLimitMB,
+		PHPOpcacheMB:             DefaultPHPOpcacheMB,
+		TmpfsTmpMB:               DefaultTmpfsTmpMB,
+		TmpfsRunMB:               DefaultTmpfsRunMB,
+		TmpfsBootstrapCacheMB:    DefaultTmpfsBootstrapCacheMB,
+		TmpfsFrameworkCacheMB:    DefaultTmpfsFrameworkCacheMB,
+		TmpfsFrameworkSessionsMB: DefaultTmpfsFrameworkSessionsMB,
+		TmpfsFrameworkViewsMB:    DefaultTmpfsFrameworkViewsMB,
+		RequireNoSwap:            false,
 		DockerSocket:          DefaultDockerSocket,
 		DockerDataRoot:        DefaultDockerRoot,
 		DockerConfigDir:       DefaultDockerConfigDir,
@@ -165,9 +183,52 @@ func ValidateRuntimeImageRef(image string) error {
 	return nil
 }
 
-// ValidatePHPMemoryBudget verifies conservative PHP-FPM worker, memory_limit,
-// and OPcache sizing fits inside the configured container memory limit along
-// with baseline runtime overhead (PHP-FPM master, Nginx, Supervisor).
+// ContainerTmpfsCeilings returns the effective per-mount container-local tmpfs
+// size ceilings in MiB (falling back to safe defaults for zero values).
+func ContainerTmpfsCeilings(cfg *Config) (tmpMB, runMB, bootstrapMB, cacheMB, sessionsMB, viewsMB int) {
+	tmpMB = DefaultTmpfsTmpMB
+	runMB = DefaultTmpfsRunMB
+	bootstrapMB = DefaultTmpfsBootstrapCacheMB
+	cacheMB = DefaultTmpfsFrameworkCacheMB
+	sessionsMB = DefaultTmpfsFrameworkSessionsMB
+	viewsMB = DefaultTmpfsFrameworkViewsMB
+	if cfg == nil {
+		return
+	}
+	if cfg.TmpfsTmpMB != 0 {
+		tmpMB = cfg.TmpfsTmpMB
+	}
+	if cfg.TmpfsRunMB != 0 {
+		runMB = cfg.TmpfsRunMB
+	}
+	if cfg.TmpfsBootstrapCacheMB != 0 {
+		bootstrapMB = cfg.TmpfsBootstrapCacheMB
+	}
+	if cfg.TmpfsFrameworkCacheMB != 0 {
+		cacheMB = cfg.TmpfsFrameworkCacheMB
+	}
+	if cfg.TmpfsFrameworkSessionsMB != 0 {
+		sessionsMB = cfg.TmpfsFrameworkSessionsMB
+	}
+	if cfg.TmpfsFrameworkViewsMB != 0 {
+		viewsMB = cfg.TmpfsFrameworkViewsMB
+	}
+	return
+}
+
+// TotalContainerTmpfsMB returns the sum of all configured container-local tmpfs ceilings in MiB.
+func TotalContainerTmpfsMB(cfg *Config) int {
+	tmpMB, runMB, bootstrapMB, cacheMB, sessionsMB, viewsMB := ContainerTmpfsCeilings(cfg)
+	return tmpMB + runMB + bootstrapMB + cacheMB + sessionsMB + viewsMB
+}
+
+// ValidatePHPMemoryBudget verifies that the planned container memory budget:
+//
+//	php_fpm_max_children * php_memory_limit_mb + php_opcache_mb + runtime_overhead_mb + total_tmpfs_mb
+//
+// fits inside container_memory_mb. Note: PHP memory_limit is a per-script userland
+// allocation limit, NOT a strict OS process-memory cap; real container RSS depends
+// on workload, C extensions, shared memory, kernel accounting, and live tmpfs usage.
 func ValidatePHPMemoryBudget(cfg *Config) error {
 	if cfg == nil {
 		return errors.New("config is nil")
@@ -189,6 +250,9 @@ func ValidatePHPMemoryBudget(cfg *Config) error {
 		opcacheMB = DefaultPHPOpcacheMB
 	}
 
+	if memMB < 128 || memMB > 8192 {
+		return fmt.Errorf("container_memory_mb must be between 128 and 8192 (got %d)", memMB)
+	}
 	if workers < 1 || workers > 64 {
 		return fmt.Errorf("php_fpm_max_children must be between 1 and 64 (got %d)", workers)
 	}
@@ -198,10 +262,25 @@ func ValidatePHPMemoryBudget(cfg *Config) error {
 	if opcacheMB < 16 || opcacheMB > 512 {
 		return fmt.Errorf("php_opcache_mb must be between 16 and 512 (got %d)", opcacheMB)
 	}
-	worstCaseMB := workers*phpLimitMB + opcacheMB + DefaultPHPRuntimeOverheadMB
-	if worstCaseMB > memMB {
-		return fmt.Errorf("PHP-FPM memory budget (%d workers * %dM + %dM OPcache + %dM overhead = %dM) exceeds container_memory_mb (%dM)",
-			workers, phpLimitMB, opcacheMB, DefaultPHPRuntimeOverheadMB, worstCaseMB, memMB)
+
+	tmpMB, runMB, bootstrapMB, cacheMB, sessionsMB, viewsMB := ContainerTmpfsCeilings(cfg)
+	for label, val := range map[string]int{
+		"tmpfs_tmp_mb":                tmpMB,
+		"tmpfs_run_mb":                runMB,
+		"tmpfs_bootstrap_cache_mb":    bootstrapMB,
+		"tmpfs_framework_cache_mb":    cacheMB,
+		"tmpfs_framework_sessions_mb": sessionsMB,
+		"tmpfs_framework_views_mb":    viewsMB,
+	} {
+		if val < 4 || val > 2048 {
+			return fmt.Errorf("%s must be between 4 and 2048 (got %d)", label, val)
+		}
+	}
+	tmpfsTotalMB := tmpMB + runMB + bootstrapMB + cacheMB + sessionsMB + viewsMB
+	plannedMB := workers*phpLimitMB + opcacheMB + DefaultPHPRuntimeOverheadMB + tmpfsTotalMB
+	if plannedMB > memMB {
+		return fmt.Errorf("planned container memory budget (%d workers * %dM PHP allowance + %dM OPcache + %dM overhead + %dM tmpfs ceilings = %dM) exceeds container_memory_mb (%dM)",
+			workers, phpLimitMB, opcacheMB, DefaultPHPRuntimeOverheadMB, tmpfsTotalMB, plannedMB, memMB)
 	}
 	return nil
 }
@@ -237,9 +316,11 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	if v := os.Getenv("ENCRYPT_CONTAINER_MEMORY_MB"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n >= 128 && n <= 8192 {
-			cfg.ContainerMemoryMB = n
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ENCRYPT_CONTAINER_MEMORY_MB %q: %w", v, err)
 		}
+		cfg.ContainerMemoryMB = n
 	}
 	if v := os.Getenv("ENCRYPT_CONTAINER_CPUS"); v != "" {
 		cfg.ContainerCPUs = v
@@ -274,6 +355,22 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("invalid ENCRYPT_PHP_OPCACHE_MB %q: %w", v, err)
 		}
 		cfg.PHPOpcacheMB = n
+	}
+	for envName, dst := range map[string]*int{
+		"ENCRYPT_TMPFS_TMP_MB":                &cfg.TmpfsTmpMB,
+		"ENCRYPT_TMPFS_RUN_MB":                &cfg.TmpfsRunMB,
+		"ENCRYPT_TMPFS_BOOTSTRAP_CACHE_MB":    &cfg.TmpfsBootstrapCacheMB,
+		"ENCRYPT_TMPFS_FRAMEWORK_CACHE_MB":    &cfg.TmpfsFrameworkCacheMB,
+		"ENCRYPT_TMPFS_FRAMEWORK_SESSIONS_MB": &cfg.TmpfsFrameworkSessionsMB,
+		"ENCRYPT_TMPFS_FRAMEWORK_VIEWS_MB":    &cfg.TmpfsFrameworkViewsMB,
+	} {
+		if v := os.Getenv(envName); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				return nil, fmt.Errorf("invalid %s %q: %w", envName, v, err)
+			}
+			*dst = n
+		}
 	}
 	if v := os.Getenv("ENCRYPT_REQUIRE_NO_SWAP"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -341,6 +438,24 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.PHPOpcacheMB == 0 {
 		cfg.PHPOpcacheMB = DefaultPHPOpcacheMB
+	}
+	if cfg.TmpfsTmpMB == 0 {
+		cfg.TmpfsTmpMB = DefaultTmpfsTmpMB
+	}
+	if cfg.TmpfsRunMB == 0 {
+		cfg.TmpfsRunMB = DefaultTmpfsRunMB
+	}
+	if cfg.TmpfsBootstrapCacheMB == 0 {
+		cfg.TmpfsBootstrapCacheMB = DefaultTmpfsBootstrapCacheMB
+	}
+	if cfg.TmpfsFrameworkCacheMB == 0 {
+		cfg.TmpfsFrameworkCacheMB = DefaultTmpfsFrameworkCacheMB
+	}
+	if cfg.TmpfsFrameworkSessionsMB == 0 {
+		cfg.TmpfsFrameworkSessionsMB = DefaultTmpfsFrameworkSessionsMB
+	}
+	if cfg.TmpfsFrameworkViewsMB == 0 {
+		cfg.TmpfsFrameworkViewsMB = DefaultTmpfsFrameworkViewsMB
 	}
 	if cfg.DockerConfigDir == "" {
 		cfg.DockerConfigDir = filepath.Join(cfg.RunRoot, "docker-config")

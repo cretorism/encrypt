@@ -124,18 +124,25 @@ func testConfig(t *testing.T) *config.Config {
 		ContainerCPUs:         "1.5",
 		ContainerUID:          10001,
 		ContainerGID:          10001,
-		PHPFpmMaxChildren:     4,
-		PHPMemoryLimitMB:      128,
-		PHPOpcacheMB:          64,
+		PHPFpmMaxChildren:        config.DefaultPHPFpmMaxChildren,
+		PHPMemoryLimitMB:         config.DefaultPHPMemoryLimitMB,
+		PHPOpcacheMB:             config.DefaultPHPOpcacheMB,
+		TmpfsTmpMB:               config.DefaultTmpfsTmpMB,
+		TmpfsRunMB:               config.DefaultTmpfsRunMB,
+		TmpfsBootstrapCacheMB:    config.DefaultTmpfsBootstrapCacheMB,
+		TmpfsFrameworkCacheMB:    config.DefaultTmpfsFrameworkCacheMB,
+		TmpfsFrameworkSessionsMB: config.DefaultTmpfsFrameworkSessionsMB,
+		TmpfsFrameworkViewsMB:    config.DefaultTmpfsFrameworkViewsMB,
 	}
 }
 
 func baseProbeForConfig(cfg *config.Config) *fakeProbe {
 	return &fakeProbe{
 		files: map[string][]byte{
-			"/proc/mounts":  []byte(""),
-			"/proc/meminfo": []byte("MemTotal:        6144000 kB\nMemAvailable:    4096000 kB\n"),
-			"/proc/swaps":   []byte("Filename\t\t\tType\t\tSize\tUsed\tPriority\n"),
+			"/proc/mounts":    []byte(""),
+			"/proc/meminfo":   []byte("MemTotal:        6144000 kB\nMemAvailable:    4096000 kB\n"),
+			"/proc/swaps":     []byte("Filename\t\t\tType\t\tSize\tUsed\tPriority\n"),
+			"/proc/net/route": []byte("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\neth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"),
 		},
 		stats: map[string]os.FileInfo{
 			cfg.DockerSocket:   fakeFileInfo{name: "docker.sock", mode: os.ModeSocket | 0660},
@@ -531,12 +538,18 @@ func TestWriteIsolatedComposeNonRootHardened(t *testing.T) {
 		}
 	}
 
-	// Refuse oversized PHP-FPM memory budget
+	// Refuse oversized PHP-FPM memory budget (4*128 + 64 + 80 + 152 = 808 > 768)
 	overBudget := *cfg
-	overBudget.PHPFpmMaxChildren = 8
-	overBudget.PHPMemoryLimitMB = 256
+	overBudget.PHPFpmMaxChildren = 4
 	if _, err := WriteIsolatedCompose(&overBudget, "acme-app", "127.0.0.1:18080"); err == nil {
-		t.Fatal("expected over-budget PHP-FPM config to be rejected by WriteIsolatedCompose")
+		t.Fatal("expected over-budget 4-worker PHP-FPM + tmpfs config to be rejected by WriteIsolatedCompose")
+	}
+
+	// Refuse oversized tmpfs ceilings
+	overTmpfs := *cfg
+	overTmpfs.TmpfsFrameworkCacheMB = 200
+	if _, err := WriteIsolatedCompose(&overTmpfs, "acme-app", "127.0.0.1:18080"); err == nil {
+		t.Fatal("expected over-budget tmpfs config to be rejected by WriteIsolatedCompose")
 	}
 
 	path, err := WriteIsolatedCompose(cfg, "acme-app", "127.0.0.1:18080")
@@ -557,11 +570,19 @@ func TestWriteIsolatedComposeNonRootHardened(t *testing.T) {
 		`no-new-privileges:true`,
 		`pids_limit: 256`,
 		`core: 0`,
-		`ENCRYPT_PHP_FPM_MAX_CHILDREN: "4"`,
+		`ENCRYPT_PHP_FPM_MAX_CHILDREN: "3"`,
 		`ENCRYPT_PHP_MEMORY_LIMIT_MB: "128"`,
 		`ENCRYPT_PHP_OPCACHE_MB: "64"`,
+		`ENCRYPT_CONTAINER_MEMORY_MB: "768"`,
+		`ENCRYPT_CONTAINER_TMPFS_TOTAL_MB: "152"`,
 		`mem_limit: 768m`,
 		`memswap_limit: 768m`,
+		`/tmp:rw,nosuid,nodev,noexec,size=48m`,
+		`/run:rw,nosuid,nodev,noexec,size=8m`,
+		`/var/www/app/bootstrap/cache:rw,nosuid,nodev,noexec,size=16m`,
+		`/var/www/app/storage/framework/cache:rw,nosuid,nodev,noexec,size=32m`,
+		`/var/www/app/storage/framework/sessions:rw,nosuid,nodev,noexec,size=16m`,
+		`/var/www/app/storage/framework/views:rw,nosuid,nodev,noexec,size=32m`,
 		`uid=10001,gid=10001,nosuid,nodev,noexec`,
 		`"127.0.0.1:18080:8080"`,
 		`http://127.0.0.1:8081/healthz`,

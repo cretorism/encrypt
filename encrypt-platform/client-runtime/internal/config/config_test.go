@@ -75,11 +75,31 @@ func TestValidateRuntimeImageRef(t *testing.T) {
 
 func TestValidatePHPMemoryBudget(t *testing.T) {
 	cfg := Default()
+	if cfg.PHPFpmMaxChildren != 3 {
+		t.Fatalf("expected default php_fpm_max_children=3, got %d", cfg.PHPFpmMaxChildren)
+	}
+	if got := TotalContainerTmpfsMB(cfg); got != 152 {
+		t.Fatalf("expected default total tmpfs ceilings=152 MB, got %d", got)
+	}
 	if err := ValidatePHPMemoryBudget(cfg); err != nil {
-		t.Fatalf("expected default PHP-FPM memory budget to fit inside 768m, got: %v", err)
+		t.Fatalf("expected default PHP-FPM + tmpfs budget (680m) to fit inside 768m, got: %v", err)
 	}
 
-	// Old unsafe Stage A4 defaults (8 * 256M + 128M OPcache + 80M overhead = 2256M > 768M) must fail.
+	// 4 * 128M + 64M OPcache + 80M overhead + 152M tmpfs = 808M > 768M must fail.
+	fourWorkers := Default()
+	fourWorkers.PHPFpmMaxChildren = 4
+	if err := ValidatePHPMemoryBudget(fourWorkers); err == nil {
+		t.Fatal("expected 4*128M + 152M tmpfs (808m) to be rejected for 768m container limit")
+	}
+
+	// Oversized container-local tmpfs ceiling must fail.
+	bigTmpfs := Default()
+	bigTmpfs.TmpfsFrameworkCacheMB = 200 // 680 - 32 + 200 = 848M > 768M
+	if err := ValidatePHPMemoryBudget(bigTmpfs); err == nil {
+		t.Fatal("expected oversized tmpfs_framework_cache_mb to be rejected for 768m container limit")
+	}
+
+	// Old unsafe Stage A4 defaults (8 * 256M + ...) must fail.
 	over := Default()
 	over.PHPFpmMaxChildren = 8
 	over.PHPMemoryLimitMB = 256
@@ -89,12 +109,40 @@ func TestValidatePHPMemoryBudget(t *testing.T) {
 	}
 
 	scaled := Default()
-	scaled.ContainerMemoryMB = 1536
-	scaled.PHPFpmMaxChildren = 8
-	scaled.PHPMemoryLimitMB = 160
-	scaled.PHPOpcacheMB = 96
+	scaled.ContainerMemoryMB = 1024
+	scaled.PHPFpmMaxChildren = 4
 	if err := ValidatePHPMemoryBudget(scaled); err != nil {
-		t.Fatalf("expected scaled config to pass, got: %v", err)
+		t.Fatalf("expected scaled 1024m config with 4 workers (808m) to pass, got: %v", err)
+	}
+
+	scaledLarge := Default()
+	scaledLarge.ContainerMemoryMB = 1792
+	scaledLarge.PHPFpmMaxChildren = 8
+	scaledLarge.PHPMemoryLimitMB = 160
+	scaledLarge.PHPOpcacheMB = 96
+	if err := ValidatePHPMemoryBudget(scaledLarge); err != nil {
+		t.Fatalf("expected scaled 1792m config (1608m) to pass, got: %v", err)
+	}
+}
+
+func TestLoadRejectsInvalidMemoryAndTmpfsEnv(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "missing.json")
+
+	t.Setenv("ENCRYPT_CONTAINER_MEMORY_MB", "not-a-number")
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("expected Load to reject non-integer ENCRYPT_CONTAINER_MEMORY_MB")
+	}
+	t.Setenv("ENCRYPT_CONTAINER_MEMORY_MB", "")
+
+	t.Setenv("ENCRYPT_TMPFS_TMP_MB", "abc")
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("expected Load to reject non-integer ENCRYPT_TMPFS_TMP_MB")
+	}
+	t.Setenv("ENCRYPT_TMPFS_TMP_MB", "")
+
+	t.Setenv("ENCRYPT_TMPFS_FRAMEWORK_CACHE_MB", "256")
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("expected Load to reject over-budget ENCRYPT_TMPFS_FRAMEWORK_CACHE_MB=256 on 768m limit")
 	}
 }
 

@@ -620,6 +620,8 @@ func WriteIsolatedCompose(cfg *config.Config, slug string, listenAddr string) (s
 	if phpOpcacheMB == 0 {
 		phpOpcacheMB = config.DefaultPHPOpcacheMB
 	}
+	tmpMB, runMB, bootstrapMB, cacheMB, sessionsMB, viewsMB := config.ContainerTmpfsCeilings(cfg)
+	tmpfsTotalMB := tmpMB + runMB + bootstrapMB + cacheMB + sessionsMB + viewsMB
 	appDir := AppTmpfsPath(cfg, slug)
 	dataDir := AppDataPath(cfg, slug)
 	composePath := ComposeFilePath(cfg, slug)
@@ -645,6 +647,8 @@ services:
       ENCRYPT_PHP_FPM_MAX_CHILDREN: "%d"
       ENCRYPT_PHP_MEMORY_LIMIT_MB: "%d"
       ENCRYPT_PHP_OPCACHE_MB: "%d"
+      ENCRYPT_CONTAINER_MEMORY_MB: "%d"
+      ENCRYPT_CONTAINER_TMPFS_TOTAL_MB: "%d"
     ports:
       - "%s:8080"
     volumes:
@@ -663,12 +667,12 @@ services:
         target: /var/www/app/.env
         read_only: true
     tmpfs:
-      - /tmp:size=64m,mode=1770,uid=%d,gid=%d,nosuid,nodev,noexec
-      - /run:size=16m,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
-      - /var/www/app/bootstrap/cache:size=32m,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
-      - /var/www/app/storage/framework/cache:size=64m,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
-      - /var/www/app/storage/framework/sessions:size=32m,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
-      - /var/www/app/storage/framework/views:size=64m,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
+      - /tmp:size=%dm,mode=1770,uid=%d,gid=%d,nosuid,nodev,noexec
+      - /run:size=%dm,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
+      - /var/www/app/bootstrap/cache:size=%dm,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/cache:size=%dm,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/sessions:size=%dm,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/views:size=%dm,mode=0750,uid=%d,gid=%d,nosuid,nodev,noexec
     mem_limit: %dm
     memswap_limit: %dm
     cpus: "%s"
@@ -679,9 +683,14 @@ services:
       retries: 3
       start_period: 15s
 `, ComposeProjectName(slug), cfg.RuntimeImage, uid, gid,
-		phpWorkers, phpMemMB, phpOpcacheMB,
+		phpWorkers, phpMemMB, phpOpcacheMB, memMB, tmpfsTotalMB,
 		listenAddr, appDir, dataDir, dataDir, dataDir,
-		uid, gid, uid, gid, uid, gid, uid, gid, uid, gid, uid, gid,
+		tmpMB, uid, gid,
+		runMB, uid, gid,
+		bootstrapMB, uid, gid,
+		cacheMB, uid, gid,
+		sessionsMB, uid, gid,
+		viewsMB, uid, gid,
 		memMB, memMB, cpus)
 
 	if err := os.MkdirAll(filepath.Dir(composePath), 0700); err != nil {

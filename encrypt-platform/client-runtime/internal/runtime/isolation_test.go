@@ -115,7 +115,10 @@ func TestRunDoctorChecks(t *testing.T) {
 		probe.stats[ContainerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-containerd.service", mode: 0644}
 		probe.stats[DockerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-dockerd.service", mode: 0644}
 		runner := &fakeRunner{
-			fn: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+			fn: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+				if strings.HasSuffix(name, "/ip") {
+					return []byte("1: lo    inet 127.0.0.1/8 scope host lo\n"), nil
+				}
 				joined := strings.Join(args, " ")
 				switch {
 				case strings.Contains(joined, " info "):
@@ -144,7 +147,7 @@ func TestRunDoctorChecks(t *testing.T) {
 		// Services not installed
 		probeMissingUnits := baseProbeForConfig(cfg)
 		delete(probeMissingUnits.stats, cfg.DockerSocket)
-		setupFakes(t, &fakeRunner{}, probeMissingUnits)
+		setupFakes(t, validIPAddrRunner(), probeMissingUnits)
 		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), cfg)); got != ReadinessServicesNotInstalled {
 			t.Fatalf("expected %q, got %q", ReadinessServicesNotInstalled, got)
 		}
@@ -154,7 +157,7 @@ func TestRunDoctorChecks(t *testing.T) {
 		probeStopped.stats[ContainerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-containerd.service", mode: 0644}
 		probeStopped.stats[DockerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-dockerd.service", mode: 0644}
 		delete(probeStopped.stats, cfg.DockerSocket)
-		setupFakes(t, &fakeRunner{}, probeStopped)
+		setupFakes(t, validIPAddrRunner(), probeStopped)
 		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), cfg)); got != ReadinessServicesStopped {
 			t.Fatalf("expected %q, got %q", ReadinessServicesStopped, got)
 		}
@@ -164,7 +167,10 @@ func TestRunDoctorChecks(t *testing.T) {
 		probeNoCompose.stats[ContainerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-containerd.service", mode: 0644}
 		probeNoCompose.stats[DockerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-dockerd.service", mode: 0644}
 		setupFakes(t, &fakeRunner{
-			fn: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+			fn: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+				if strings.HasSuffix(name, "/ip") {
+					return []byte("1: lo    inet 127.0.0.1/8 scope host lo\n"), nil
+				}
 				joined := strings.Join(args, " ")
 				switch {
 				case strings.Contains(joined, " info "):
@@ -185,9 +191,30 @@ func TestRunDoctorChecks(t *testing.T) {
 		// Network conflict
 		netCfg := *cfg
 		netCfg.DockerAddressPoolBase = "172.17.0.0/16"
-		setupFakes(t, &fakeRunner{}, probeNoCompose)
+		setupFakes(t, validIPAddrRunner(), probeNoCompose)
 		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), &netCfg)); got != ReadinessNetworkConflict {
 			t.Fatalf("expected %q, got %q", ReadinessNetworkConflict, got)
+		}
+
+		// Network preflight incomplete (missing /proc/net/route)
+		probeNoRoutes := baseProbeForConfig(cfg)
+		delete(probeNoRoutes.files, "/proc/net/route")
+		setupFakes(t, validIPAddrRunner(), probeNoRoutes)
+		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), cfg)); got != ReadinessNetworkPreflightFailed {
+			t.Fatalf("expected %q for missing /proc/net/route, got %q", ReadinessNetworkPreflightFailed, got)
+		}
+
+		// Network preflight incomplete (failing ip command)
+		setupFakes(t, &fakeRunner{
+			fn: func(_ context.Context, _ []string, name string, _ ...string) ([]byte, error) {
+				if strings.HasSuffix(name, "/ip") {
+					return nil, errors.New("ip failed")
+				}
+				return nil, nil
+			},
+		}, probeNoCompose)
+		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), cfg)); got != ReadinessNetworkPreflightFailed {
+			t.Fatalf("expected %q for failing ip command, got %q", ReadinessNetworkPreflightFailed, got)
 		}
 	})
 
@@ -198,7 +225,10 @@ func TestRunDoctorChecks(t *testing.T) {
 		probe.kernel = "5.15.0-112-generic"
 		probe.files["/proc/swaps"] = []byte("Filename\tType\tSize\tUsed\tPriority\n/swapfile\tfile\t1024\t0\t-2\n")
 		runner := &fakeRunner{
-			fn: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+			fn: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+				if strings.HasSuffix(name, "/ip") {
+					return []byte("1: lo    inet 127.0.0.1/8 scope host lo\n"), nil
+				}
 				joined := strings.Join(args, " ")
 				switch {
 				case strings.Contains(joined, " info "):

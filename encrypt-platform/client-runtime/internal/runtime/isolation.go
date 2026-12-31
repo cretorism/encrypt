@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,9 +27,10 @@ const (
 	ReadinessServicesNotInstalled = "services_not_installed"
 	ReadinessServicesStopped      = "services_stopped"
 	ReadinessIsolationFailed      = "isolation_failed"
-	ReadinessNetworkConflict      = "network_conflict"
-	ReadinessComposeUnavailable   = "compose_unavailable"
-	ReadinessRuntimeImageMissing  = "runtime_image_missing"
+	ReadinessNetworkConflict        = "network_conflict"
+	ReadinessNetworkPreflightFailed = "network_preflight_failed"
+	ReadinessComposeUnavailable     = "compose_unavailable"
+	ReadinessRuntimeImageMissing    = "runtime_image_missing"
 )
 
 func EffectiveContainerdSocket(cfg *config.Config) string {
@@ -255,6 +257,8 @@ func SummarizeDoctorReadiness(checks []DoctorCheck) string {
 		status["docker_isolation_paths"] == "fail",
 		status["containerd_isolation_paths"] == "fail":
 		return ReadinessIsolationFailed
+	case status["docker_network_preflight"] == "fail":
+		return ReadinessNetworkPreflightFailed
 	case status["docker_network_isolation"] == "fail":
 		return ReadinessNetworkConflict
 	case status["isolated_services_installed"] == "fail":
@@ -314,7 +318,8 @@ func RunDoctor(ctx context.Context, cfg *config.Config) []DoctorCheck {
 		if memMB == 0 {
 			memMB = config.DefaultContainerMemMB
 		}
-		checks = append(checks, DoctorCheck{Name: "php_memory_budget", Status: "pass", Detail: fmt.Sprintf("%d workers * %dM + %dM OPcache + %dM overhead <= %dM container limit", workers, memLimit, opcache, config.DefaultPHPRuntimeOverheadMB, memMB)})
+		tmpfsTotal := config.TotalContainerTmpfsMB(cfg)
+		checks = append(checks, DoctorCheck{Name: "php_memory_budget", Status: "pass", Detail: fmt.Sprintf("%d workers * %dM + %dM OPcache + %dM overhead + %dM tmpfs <= %dM container limit", workers, memLimit, opcache, config.DefaultPHPRuntimeOverheadMB, tmpfsTotal, memMB)})
 	}
 
 	if err := ValidateDockerIsolationPaths(cfg, false); err != nil {
@@ -330,7 +335,11 @@ func RunDoctor(ctx context.Context, cfg *config.Config) []DoctorCheck {
 	}
 
 	if netSummary, err := CheckNetworkConflicts(ctx, cfg); err != nil {
-		checks = append(checks, DoctorCheck{Name: "docker_network_isolation", Status: "fail", Detail: err.Error()})
+		if errors.Is(err, ErrNetworkPreflightIncomplete) {
+			checks = append(checks, DoctorCheck{Name: "docker_network_preflight", Status: "fail", Detail: err.Error()})
+		} else {
+			checks = append(checks, DoctorCheck{Name: "docker_network_isolation", Status: "fail", Detail: err.Error()})
+		}
 	} else {
 		checks = append(checks, DoctorCheck{Name: "docker_network_isolation", Status: "pass", Detail: netSummary})
 	}

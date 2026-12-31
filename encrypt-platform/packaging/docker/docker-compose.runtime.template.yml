@@ -20,9 +20,11 @@ services:
     ulimits:
       core: 0
     environment:
-      ENCRYPT_PHP_FPM_MAX_CHILDREN: "4"
+      ENCRYPT_PHP_FPM_MAX_CHILDREN: "3"
       ENCRYPT_PHP_MEMORY_LIMIT_MB: "128"
       ENCRYPT_PHP_OPCACHE_MB: "64"
+      ENCRYPT_CONTAINER_MEMORY_MB: "768"
+      ENCRYPT_CONTAINER_TMPFS_TOTAL_MB: "152"
     ports:
       # STRICTLY canonical IPv4 loopback only — Cloudflare Tunnel routes public domain here.
       - "127.0.0.1:18080:8080"
@@ -44,12 +46,12 @@ services:
         target: /var/www/app/.env
         read_only: true
     tmpfs:
-      - /tmp:size=64m,mode=1770,uid=10001,gid=10001,nosuid,nodev,noexec
-      - /run:size=16m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
-      - /var/www/app/bootstrap/cache:size=32m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
-      - /var/www/app/storage/framework/cache:size=64m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
-      - /var/www/app/storage/framework/sessions:size=32m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
-      - /var/www/app/storage/framework/views:size=64m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /tmp:size=48m,mode=1770,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /run:size=8m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /var/www/app/bootstrap/cache:size=16m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/cache:size=32m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/sessions:size=16m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
+      - /var/www/app/storage/framework/views:size=32m,mode=0750,uid=10001,gid=10001,nosuid,nodev,noexec
     mem_limit: 768m
     memswap_limit: 768m
     cpus: "1.5"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -11,6 +12,10 @@ import (
 
 	"encrypt-platform/client-runtime/internal/config"
 )
+
+// ErrNetworkPreflightIncomplete indicates host route or IPv4 interface inspection
+// could not be completed, so conflict-free status cannot be guaranteed.
+var ErrNetworkPreflightIncomplete = errors.New("network preflight incomplete")
 
 var (
 	rfc1918Blocks = mustParseCIDRs([]string{
@@ -127,12 +132,22 @@ func ValidateAddressPool(base string, size int) (*net.IPNet, error) {
 }
 
 // ParseProcNetRoute parses IPv4 routes from Linux /proc/net/route, ignoring the default 0.0.0.0/0 route.
+// It returns an error if the content is empty or missing the expected /proc/net/route header.
 func ParseProcNetRoute(raw []byte) ([]*net.IPNet, error) {
 	lines := strings.Split(string(raw), "\n")
+	headerSeen := false
 	routes := make([]*net.IPNet, 0, len(lines))
-	for i, line := range lines {
+	for _, line := range lines {
 		line = strings.TrimSpace(line)
-		if line == "" || i == 0 {
+		if line == "" {
+			continue
+		}
+		if !headerSeen {
+			fields := strings.Fields(line)
+			if len(fields) < 8 || fields[0] != "Iface" {
+				return nil, fmt.Errorf("unexpected /proc/net/route header: %q", line)
+			}
+			headerSeen = true
 			continue
 		}
 		fields := strings.Fields(line)
@@ -161,6 +176,9 @@ func ParseProcNetRoute(raw []byte) ([]*net.IPNet, error) {
 			continue
 		}
 		routes = append(routes, &net.IPNet{IP: ip.Mask(mask), Mask: mask})
+	}
+	if !headerSeen {
+		return nil, errors.New("/proc/net/route is empty")
 	}
 	return routes, nil
 }
@@ -207,8 +225,10 @@ func ParseRouteInterfaces(raw []byte) []string {
 }
 
 // CheckNetworkConflicts validates the configured isolated Docker address pool against
-// kernel routes (/proc/net/route) and active IPv4 interface addresses without ever
-// connecting to or modifying the host Docker daemon.
+// kernel routes (/proc/net/route) and active IPv4 interface addresses (`ip -4 -o addr show`)
+// without ever connecting to or modifying the host Docker daemon.
+// Both inspections must succeed; missing/unreadable route data or a missing/failing `ip`
+// command fails safely with ErrNetworkPreflightIncomplete instead of reporting no conflicts.
 func CheckNetworkConflicts(ctx context.Context, cfg *config.Config) (string, error) {
 	base, size := EffectiveDockerAddressPool(cfg)
 	pool, err := ValidateAddressPool(base, size)
@@ -216,33 +236,45 @@ func CheckNetworkConflicts(ctx context.Context, cfg *config.Config) (string, err
 		return "", err
 	}
 
-	var notes []string
-	if rawRoutes, rErr := ActiveProbe.ReadFile("/proc/net/route"); rErr == nil {
-		routes, _ := ParseProcNetRoute(rawRoutes)
-		for _, rt := range routes {
-			if CIDROverlaps(pool, rt) {
-				return "", fmt.Errorf("configured isolated Docker address pool %s conflicts with existing host route %s", pool.String(), rt.String())
-			}
-		}
-		for _, iface := range ParseRouteInterfaces(rawRoutes) {
-			if iface == "docker0" {
-				notes = append(notes, "host docker0 detected (avoided via bridge=none)")
-				break
-			}
+	rawRoutes, rErr := ActiveProbe.ReadFile("/proc/net/route")
+	if rErr != nil {
+		return "", fmt.Errorf("%w: unable to read /proc/net/route: %v", ErrNetworkPreflightIncomplete, rErr)
+	}
+	routes, pErr := ParseProcNetRoute(rawRoutes)
+	if pErr != nil {
+		return "", fmt.Errorf("%w: %v", ErrNetworkPreflightIncomplete, pErr)
+	}
+	for _, rt := range routes {
+		if CIDROverlaps(pool, rt) {
+			return "", fmt.Errorf("configured isolated Docker address pool %s conflicts with existing host route %s", pool.String(), rt.String())
 		}
 	}
 
-	if ipBin, bErr := ActiveProbe.ResolveBinary("ip"); bErr == nil {
-		cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		out, runErr := ActiveRunner.Run(cmdCtx, nil, ipBin, "-4", "-o", "addr", "show")
-		cancel()
-		if runErr == nil {
-			cidrs, _ := ParseIPAddrCIDRs(string(out))
-			for _, existing := range cidrs {
-				if CIDROverlaps(pool, existing) {
-					return "", fmt.Errorf("configured isolated Docker address pool %s conflicts with existing host interface address %s", pool.String(), existing.String())
-				}
-			}
+	var notes []string
+	for _, iface := range ParseRouteInterfaces(rawRoutes) {
+		if iface == "docker0" {
+			notes = append(notes, "host docker0 detected (avoided via bridge=none)")
+			break
+		}
+	}
+
+	ipBin, bErr := ActiveProbe.ResolveBinary("ip")
+	if bErr != nil {
+		return "", fmt.Errorf("%w: required binary 'ip' not found for interface conflict check: %v", ErrNetworkPreflightIncomplete, bErr)
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	out, runErr := ActiveRunner.Run(cmdCtx, nil, ipBin, "-4", "-o", "addr", "show")
+	cancel()
+	if runErr != nil {
+		return "", fmt.Errorf("%w: failed to run '%s -4 -o addr show': %v", ErrNetworkPreflightIncomplete, ipBin, runErr)
+	}
+	cidrs, _ := ParseIPAddrCIDRs(string(out))
+	if len(cidrs) == 0 {
+		return "", fmt.Errorf("%w: '%s -4 -o addr show' returned no parseable IPv4 interface addresses", ErrNetworkPreflightIncomplete, ipBin)
+	}
+	for _, existing := range cidrs {
+		if CIDROverlaps(pool, existing) {
+			return "", fmt.Errorf("configured isolated Docker address pool %s conflicts with existing host interface address %s", pool.String(), existing.String())
 		}
 	}
 

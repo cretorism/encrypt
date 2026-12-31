@@ -119,9 +119,14 @@ validate_network_and_json() {
     echo "error: python3 is required to validate dockerd.json and subnet conflicts" >&2
     return 1
   fi
-  local ip_out=""
-  if [[ -n "${IP_BIN}" ]]; then
-    ip_out="$("${IP_BIN}" -4 -o addr show 2>/dev/null || true)"
+  if [[ -z "${IP_BIN}" || ! -x "${IP_BIN}" ]]; then
+    echo "error: required trusted binary 'ip' not found in ${TRUSTED_PATH} (needed for IPv4 interface conflict preflight)" >&2
+    return 1
+  fi
+  local ip_out
+  if ! ip_out="$("${IP_BIN}" -4 -o addr show)"; then
+    echo "error: network preflight failed: '${IP_BIN} -4 -o addr show' exited non-zero" >&2
+    return 1
   fi
   "${PYTHON3_BIN}" - "${REPO_ROOT}/deployment/ubuntu/dockerd.json.example" "${POOL_BASE}" "${POOL_SIZE}" "${ip_out}" "${DOCKERD_CFG_PATH}" <<'PY'
 import ipaddress
@@ -178,32 +183,49 @@ docker0_default = ipaddress.IPv4Network("172.17.0.0/16")
 if pool.overlaps(docker0_default):
     sys.exit(f"error: pool_base {pool} overlaps default host docker0 subnet {docker0_default}")
 
-# Check kernel IPv4 routes from /proc/net/route.
-if os.path.exists("/proc/net/route"):
-    with open("/proc/net/route", "r", encoding="utf-8") as fh:
-        for idx, line in enumerate(fh):
-            if idx == 0:
-                continue
-            parts = line.split()
-            if len(parts) < 8:
-                continue
-            try:
-                dest_le = int(parts[1], 16)
-                mask_le = int(parts[7], 16)
-            except ValueError:
-                continue
-            if dest_le == 0 and mask_le == 0:
-                continue
-            dest_ip = ipaddress.IPv4Address(struct.pack("<I", dest_le))
-            mask_ip = ipaddress.IPv4Address(struct.pack("<I", mask_le))
-            try:
-                route_net = ipaddress.IPv4Network(f"{dest_ip}/{mask_ip}", strict=False)
-            except ValueError:
-                continue
-            if pool.overlaps(route_net):
-                sys.exit(f"error: pool_base {pool} conflicts with existing host route {route_net} ({parts[0]})")
+# Require readable /proc/net/route with valid header (fail safely if missing/unreadable).
+route_path = "/proc/net/route"
+try:
+    with open(route_path, "r", encoding="utf-8") as fh:
+        route_lines = fh.read().splitlines()
+except OSError as exc:
+    sys.exit(f"error: network preflight incomplete: unable to read {route_path}: {exc}")
 
-# Check active IPv4 interface addresses from `ip -4 -o addr show`.
+header_seen = False
+for line in route_lines:
+    stripped = line.strip()
+    if not stripped:
+        continue
+    if not header_seen:
+        parts = stripped.split()
+        if len(parts) < 8 or parts[0] != "Iface":
+            sys.exit(f"error: network preflight incomplete: unexpected {route_path} header: {stripped!r}")
+        header_seen = True
+        continue
+    parts = stripped.split()
+    if len(parts) < 8:
+        continue
+    try:
+        dest_le = int(parts[1], 16)
+        mask_le = int(parts[7], 16)
+    except ValueError:
+        continue
+    if dest_le == 0 and mask_le == 0:
+        continue
+    dest_ip = ipaddress.IPv4Address(struct.pack("<I", dest_le))
+    mask_ip = ipaddress.IPv4Address(struct.pack("<I", mask_le))
+    try:
+        route_net = ipaddress.IPv4Network(f"{dest_ip}/{mask_ip}", strict=False)
+    except ValueError:
+        continue
+    if pool.overlaps(route_net):
+        sys.exit(f"error: pool_base {pool} conflicts with existing host route {route_net} ({parts[0]})")
+
+if not header_seen:
+    sys.exit(f"error: network preflight incomplete: {route_path} is empty")
+
+# Require at least one parseable IPv4 interface address from `ip -4 -o addr show`.
+iface_cidrs = []
 for line in ip_addr_out.splitlines():
     parts = line.split()
     for i in range(len(parts) - 1):
@@ -212,8 +234,12 @@ for line in ip_addr_out.splitlines():
                 iface_net = ipaddress.IPv4Interface(parts[i + 1]).network
             except ValueError:
                 continue
+            iface_cidrs.append(iface_net)
             if pool.overlaps(iface_net):
                 sys.exit(f"error: pool_base {pool} conflicts with host interface address {iface_net}")
+
+if not iface_cidrs:
+    sys.exit("error: network preflight incomplete: 'ip -4 -o addr show' returned no parseable IPv4 addresses")
 PY
 }
 
@@ -250,7 +276,7 @@ if [[ "$MODE" == "print" ]]; then
   echo "  systemctl  : ${SYSTEMCTL_BIN:-MISSING}"
   echo "  install    : ${INSTALL_BIN:-MISSING}"
   echo "  python3    : ${PYTHON3_BIN:-MISSING}"
-  echo "  ip         : ${IP_BIN:-MISSING (route check still uses /proc/net/route)}"
+  echo "  ip         : ${IP_BIN:-MISSING (REQUIRED for --apply network preflight)}"
   echo "Network isolation plan:"
   echo "  default bridge : disabled (\"bridge\": \"none\" — never creates/reuses docker0)"
   echo "  compose pool   : ${POOL_BASE} (/${POOL_SIZE} subnets)"
@@ -288,7 +314,8 @@ for pair in \
   "docker:${DOCKER_BIN}" \
   "systemctl:${SYSTEMCTL_BIN}" \
   "install:${INSTALL_BIN}" \
-  "python3:${PYTHON3_BIN}"; do
+  "python3:${PYTHON3_BIN}" \
+  "ip:${IP_BIN}"; do
   name="${pair%%:*}"
   path="${pair#*:}"
   if [[ -z "$path" || ! -x "$path" ]]; then
@@ -322,18 +349,25 @@ PRE_DOCKERD_ENABLED="no"
 "${SYSTEMCTL_BIN}" is-enabled --quiet "${CTD_UNIT_NAME}" 2>/dev/null && PRE_CTD_ENABLED="yes"
 "${SYSTEMCTL_BIN}" is-enabled --quiet "${DOCKERD_UNIT_NAME}" 2>/dev/null && PRE_DOCKERD_ENABLED="yes"
 
-# Rollback tracking (scoped strictly to actions performed by THIS invocation).
+# Rollback tracking (scoped strictly to actions attempted/created by THIS invocation).
+# Attempt flags are set BEFORE invoking systemctl or replacing unit files so partial
+# failures returning non-zero are still rolled back accurately.
 CREATED_FILES=()
 CREATED_DIRS=()
 BACKUP_DIR=""
 BACKUP_COPIES=()
 DID_DAEMON_RELOAD="no"
-STARTED_CTD="no"
-STARTED_DOCKERD="no"
-ENABLED_CTD="no"
-ENABLED_DOCKERD="no"
+CTD_UNIT_REPLACED="no"
+DOCKERD_UNIT_REPLACED="no"
+CTD_ENABLE_ATTEMPTED="no"
+CTD_START_ATTEMPTED="no"
+CTD_RESTART_ATTEMPTED="no"
+DOCKERD_ENABLE_ATTEMPTED="no"
+DOCKERD_START_ATTEMPTED="no"
+DOCKERD_RESTART_ATTEMPTED="no"
 INSTALL_COMPLETE="no"
 ROLLBACK_DONE="no"
+ROLLBACK_ERRORS=0
 
 rollback() {
   local exit_code=$?
@@ -341,46 +375,95 @@ rollback() {
     return "${exit_code}"
   fi
   ROLLBACK_DONE="yes"
-  echo "Installation failed (exit ${exit_code}); rolling back changes created by this run only..." >&2
+  ROLLBACK_ERRORS=0
 
-  if [[ "${STARTED_DOCKERD}" == "yes" ]]; then
-    "${SYSTEMCTL_BIN}" stop "${DOCKERD_UNIT_NAME}" 2>/dev/null || true
+  record_rb_err() {
+    ROLLBACK_ERRORS=$((ROLLBACK_ERRORS + 1))
+    echo "error during rollback: $1" >&2
+  }
+
+  echo "Installation failed (exit ${exit_code}); rolling back changes attempted by this run only..." >&2
+
+  # Stop ONLY previously inactive services whose start was attempted (reverse dependency order).
+  if [[ "${PRE_DOCKERD_ACTIVE}" != "yes" && "${DOCKERD_START_ATTEMPTED}" == "yes" ]]; then
+    if ! "${SYSTEMCTL_BIN}" stop "${DOCKERD_UNIT_NAME}"; then
+      record_rb_err "failed to stop ${DOCKERD_UNIT_NAME}"
+    fi
   fi
-  if [[ "${ENABLED_DOCKERD}" == "yes" ]]; then
-    "${SYSTEMCTL_BIN}" disable "${DOCKERD_UNIT_NAME}" 2>/dev/null || true
+  # Disable ONLY previously disabled services whose enable was attempted.
+  if [[ "${PRE_DOCKERD_ENABLED}" != "yes" && "${DOCKERD_ENABLE_ATTEMPTED}" == "yes" ]]; then
+    if ! "${SYSTEMCTL_BIN}" disable "${DOCKERD_UNIT_NAME}"; then
+      record_rb_err "failed to disable ${DOCKERD_UNIT_NAME}"
+    fi
   fi
-  if [[ "${STARTED_CTD}" == "yes" ]]; then
-    "${SYSTEMCTL_BIN}" stop "${CTD_UNIT_NAME}" 2>/dev/null || true
+  if [[ "${PRE_CTD_ACTIVE}" != "yes" && "${CTD_START_ATTEMPTED}" == "yes" ]]; then
+    if ! "${SYSTEMCTL_BIN}" stop "${CTD_UNIT_NAME}"; then
+      record_rb_err "failed to stop ${CTD_UNIT_NAME}"
+    fi
   fi
-  if [[ "${ENABLED_CTD}" == "yes" ]]; then
-    "${SYSTEMCTL_BIN}" disable "${CTD_UNIT_NAME}" 2>/dev/null || true
+  if [[ "${PRE_CTD_ENABLED}" != "yes" && "${CTD_ENABLE_ATTEMPTED}" == "yes" ]]; then
+    if ! "${SYSTEMCTL_BIN}" disable "${CTD_UNIT_NAME}"; then
+      record_rb_err "failed to disable ${CTD_UNIT_NAME}"
+    fi
   fi
 
+  # Restore backed-up systemd units before daemon-reload.
   local entry src dst
   for entry in "${BACKUP_COPIES[@]}"; do
     src="${entry%%::*}"
     dst="${entry#*::}"
-    if [[ -f "$src" ]]; then
-      cp -p "$src" "$dst" 2>/dev/null || true
+    if [[ ! -f "$src" ]]; then
+      record_rb_err "backup file missing for restore: ${src} -> ${dst}"
+      continue
+    fi
+    if ! cp -p "$src" "$dst"; then
+      record_rb_err "failed to restore unit backup ${src} -> ${dst}"
     fi
   done
 
+  # Remove only files newly created by this run.
   local f
   for f in "${CREATED_FILES[@]}"; do
-    rm -f "$f" 2>/dev/null || true
+    if [[ -e "$f" || -L "$f" ]]; then
+      if ! rm -f "$f"; then
+        record_rb_err "failed to remove created file ${f}"
+      fi
+    fi
   done
 
-  if [[ "${DID_DAEMON_RELOAD}" == "yes" ]]; then
-    "${SYSTEMCTL_BIN}" daemon-reload 2>/dev/null || true
+  # Reload systemd if daemon-reload was attempted or unit files were modified.
+  if [[ "${DID_DAEMON_RELOAD}" == "yes" || "${CTD_UNIT_REPLACED}" == "yes" || "${DOCKERD_UNIT_REPLACED}" == "yes" ]]; then
+    if ! "${SYSTEMCTL_BIN}" daemon-reload; then
+      record_rb_err "systemctl daemon-reload failed during rollback"
+    fi
   fi
 
-  # Remove only directories newly created by this run (and only if still empty).
+  # Restart ONLY previously active services whose unit was replaced or restarted during this run
+  # (dependency order: containerd before dockerd).
+  if [[ "${PRE_CTD_ACTIVE}" == "yes" && ( "${CTD_UNIT_REPLACED}" == "yes" || "${CTD_RESTART_ATTEMPTED}" == "yes" ) ]]; then
+    if ! "${SYSTEMCTL_BIN}" restart "${CTD_UNIT_NAME}"; then
+      record_rb_err "failed to restart previously active ${CTD_UNIT_NAME}"
+    fi
+  fi
+  if [[ "${PRE_DOCKERD_ACTIVE}" == "yes" && ( "${DOCKERD_UNIT_REPLACED}" == "yes" || "${DOCKERD_RESTART_ATTEMPTED}" == "yes" ) ]]; then
+    if ! "${SYSTEMCTL_BIN}" restart "${DOCKERD_UNIT_NAME}"; then
+      record_rb_err "failed to restart previously active ${DOCKERD_UNIT_NAME}"
+    fi
+  fi
+
+  # Remove only empty directories newly created by this run (backups are never tracked in CREATED_DIRS).
   local idx
   for (( idx=${#CREATED_DIRS[@]}-1 ; idx>=0 ; idx-- )); do
-    rmdir "${CREATED_DIRS[$idx]}" 2>/dev/null || true
+    if [[ -d "${CREATED_DIRS[$idx]}" ]]; then
+      rmdir "${CREATED_DIRS[$idx]}" 2>/dev/null || true
+    fi
   done
 
-  echo "Rollback complete. Pre-existing services, existing data directories, host Docker/containerd, swap, and sysctl were NOT touched." >&2
+  if [[ "${ROLLBACK_ERRORS}" -gt 0 ]]; then
+    echo "CRITICAL: rollback finished with ${ROLLBACK_ERRORS} error(s). Inspect unit files, backups (${BACKUP_DIR:-none}), and isolated service status manually." >&2
+  else
+    echo "Rollback complete. Timestamped backups (${BACKUP_DIR:-none}), operator configs, pre-existing data directories, host Docker/containerd, swap, and sysctl were preserved." >&2
+  fi
   return "${exit_code}"
 }
 trap rollback EXIT
@@ -408,11 +491,11 @@ for d in \
 done
 
 # Create timestamped backup before replacing existing systemd units under --upgrade.
+# Intentionally NOT tracked in CREATED_DIRS so backups are always preserved on rollback.
 if [[ "${UNITS_EXIST}" == "yes" ]]; then
   TS="$(date -u +%Y%m%dT%H%M%SZ)"
   BACKUP_DIR="${BACKUP_ROOT}/${TS}"
-  make_dir_tracked "${BACKUP_ROOT}"
-  make_dir_tracked "${BACKUP_DIR}"
+  "${INSTALL_BIN}" -d -m 0700 "${BACKUP_ROOT}" "${BACKUP_DIR}"
   for src in "${CTD_UNIT_PATH}" "${DOCKERD_UNIT_PATH}" "${CTD_CFG_PATH}" "${DOCKERD_CFG_PATH}"; do
     if [[ -f "$src" ]]; then
       cp -p "$src" "${BACKUP_DIR}/$(basename "$src")"
@@ -461,9 +544,13 @@ DOCKERD_BIN_ESC="$(escape_sed "${DOCKERD_BIN}")"
 
 if [[ ! -e "${CTD_UNIT_PATH}" ]]; then
   CREATED_FILES+=("${CTD_UNIT_PATH}")
+else
+  CTD_UNIT_REPLACED="yes"
 fi
 if [[ ! -e "${DOCKERD_UNIT_PATH}" ]]; then
   CREATED_FILES+=("${DOCKERD_UNIT_PATH}")
+else
+  DOCKERD_UNIT_REPLACED="yes"
 fi
 
 sed "s|/usr/bin/containerd|${CTD_BIN_ESC}|g" \
@@ -478,24 +565,26 @@ DID_DAEMON_RELOAD="yes"
 "${SYSTEMCTL_BIN}" daemon-reload
 
 if [[ "${PRE_CTD_ENABLED}" != "yes" ]]; then
+  CTD_ENABLE_ATTEMPTED="yes"
   "${SYSTEMCTL_BIN}" enable "${CTD_UNIT_NAME}"
-  ENABLED_CTD="yes"
 fi
 if [[ "${PRE_CTD_ACTIVE}" != "yes" ]]; then
+  CTD_START_ATTEMPTED="yes"
   "${SYSTEMCTL_BIN}" start "${CTD_UNIT_NAME}"
-  STARTED_CTD="yes"
 elif [[ "${UPGRADE}" == "yes" ]]; then
+  CTD_RESTART_ATTEMPTED="yes"
   "${SYSTEMCTL_BIN}" restart "${CTD_UNIT_NAME}"
 fi
 
 if [[ "${PRE_DOCKERD_ENABLED}" != "yes" ]]; then
+  DOCKERD_ENABLE_ATTEMPTED="yes"
   "${SYSTEMCTL_BIN}" enable "${DOCKERD_UNIT_NAME}"
-  ENABLED_DOCKERD="yes"
 fi
 if [[ "${PRE_DOCKERD_ACTIVE}" != "yes" ]]; then
+  DOCKERD_START_ATTEMPTED="yes"
   "${SYSTEMCTL_BIN}" start "${DOCKERD_UNIT_NAME}"
-  STARTED_DOCKERD="yes"
 elif [[ "${UPGRADE}" == "yes" ]]; then
+  DOCKERD_RESTART_ATTEMPTED="yes"
   "${SYSTEMCTL_BIN}" restart "${DOCKERD_UNIT_NAME}"
 fi
 

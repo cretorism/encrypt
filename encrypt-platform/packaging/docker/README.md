@@ -3,8 +3,8 @@
 These templates are used by `client-runtime` inside an **isolated** Docker + containerd runtime (`/run/encrypt-platform/docker.sock`, `/var/lib/encrypt-platform/dockerd`, `/run/encrypt-platform/containerd.sock`, `/var/lib/encrypt-platform/containerd`) so existing client Docker and containerd installations remain completely untouched.
 
 - `Dockerfile.laravel.template` — Lean non-root (`10001:10001`) PHP 8.3-FPM + Nginx + Supervisor image (no baked source code, no baked `.env`). Build-time `*-dev` packages are installed under a virtual `.build-deps` group and removed with `apk del --no-network .build-deps` while keeping runtime shared libraries.
-- `runtime/` — Unprivileged `entrypoint.sh` (validates PHP-FPM env overrides and writes runtime configs to `/run/encrypt-runtime/` for `read_only: true` rootfs compatibility), `supervisord.conf`, `nginx.conf` (IPv4 port `8080` for app traffic + internal loopback-only `127.0.0.1:8081/healthz` for runtime health), `php-fpm.conf`, `www.conf` (`127.0.0.1:9000`), `php.ini`, and `health/runtime-health.php`.
-- `docker-compose.runtime.template.yml` — Reference copy matching the authoritative Compose generator (`WriteIsolatedCompose` in `client-runtime/internal/runtime/manager.go`): read-only `tmpfs` app mount, read-write persistent data mount, `restart: "no"`, `cap_drop: [ALL]`, `no-new-privileges:true`, bound strictly to canonical IPv4 loopback (`127.0.0.1:18080`).
+- `runtime/` — Unprivileged `entrypoint.sh` (validates PHP-FPM + tmpfs budget env overrides and writes runtime configs to `/run/encrypt-runtime/` for `read_only: true` rootfs compatibility), `supervisord.conf`, `nginx.conf` (IPv4 port `8080` executing **only** `/index.php` via PHP-FPM and returning `404` for all other `.php` paths, plus internal loopback-only `127.0.0.1:8081/healthz`), `php-fpm.conf`, `www.conf` (`127.0.0.1:9000`), `php.ini`, and `health/runtime-health.php`.
+- `docker-compose.runtime.template.yml` — Reference copy matching the authoritative Compose generator (`WriteIsolatedCompose` in `client-runtime/internal/runtime/manager.go`): read-only `tmpfs` app mount, reduced container-local tmpfs ceilings (`152m` total), read-write persistent data mount, `restart: "no"`, `cap_drop: [ALL]`, `no-new-privileges:true`, bound strictly to canonical IPv4 loopback (`127.0.0.1:18080`).
 
 ## Application-Independent Runtime Healthcheck
 - `Dockerfile.laravel.template` and generated Compose files probe `http://127.0.0.1:8081/healthz`, which is bound strictly to container loopback (never exposed to the host or Cloudflare Tunnel).
@@ -12,21 +12,38 @@ These templates are used by `client-runtime` inside an **isolated** Docker + con
 - If Nginx is up but PHP-FPM is stopped or hung, `/healthz` fails with `502`, so Docker marks the container unhealthy without depending on any Laravel `/up` route.
 - Optional application-level checks remain available via `encrypt_platform status --slug <slug> --health-path /up`.
 
-## PHP-FPM Memory Defaults & Safe Scaling
-Formula enforced by `config.ValidatePHPMemoryBudget`:
+## Nginx Front-Controller-Only PHP Execution
+- On port `8080`, only the exact `/index.php` location forwards to PHP-FPM (`SCRIPT_FILENAME $realpath_root/index.php`, `SCRIPT_NAME /index.php`).
+- All other `.php` paths — including `/uploads/*.php`, `/storage/*.php`, uppercase `.PHP`, and `PATH_INFO` suffixes (e.g., `/storage/a.php/info`) — match `location ~* \.php(/|$)` and return `404`.
+- Laravel routing continues via `try_files $uri $uri/ /index.php?$query_string;`.
+- Hidden-file denials (dotfiles except `/.well-known`) and the internal loopback-only `127.0.0.1:8081/healthz` handler remain intact.
+
+## PHP-FPM & Container Memory Budget (Including All Tmpfs Ceilings)
+Formula enforced identically by `config.ValidatePHPMemoryBudget` (Go) and `runtime/entrypoint.sh` (container startup):
 
 ```text
-php_fpm_max_children * php_memory_limit_mb + php_opcache_mb + 80 MB overhead <= container_memory_mb
+php_fpm_max_children * php_memory_limit_mb + php_opcache_mb + 80 MB overhead + total_tmpfs_mb <= container_memory_mb
 ```
 
 Defaults for a `768m` container (suitable for multiple deployments on a 6 GB RAM VPS):
-- `ENCRYPT_PHP_FPM_MAX_CHILDREN=4`
+- `ENCRYPT_PHP_FPM_MAX_CHILDREN=3`
 - `ENCRYPT_PHP_MEMORY_LIMIT_MB=128`
 - `ENCRYPT_PHP_OPCACHE_MB=64`
-- Worst-case: `4 * 128 + 64 + 80 = 656 MB` (`112 MB` headroom inside `768m`).
+- Runtime overhead reserve: `80 MB` (Nginx + Supervisor + PHP-FPM master)
+- Container-local tmpfs ceilings (`ENCRYPT_CONTAINER_TMPFS_TOTAL_MB=152`):
+  - `/tmp`: `48m` (`tmpfs_tmp_mb`)
+  - `/run`: `8m` (`tmpfs_run_mb`)
+  - `/var/www/app/bootstrap/cache`: `16m` (`tmpfs_bootstrap_cache_mb`)
+  - `/var/www/app/storage/framework/cache`: `32m` (`tmpfs_framework_cache_mb`)
+  - `/var/www/app/storage/framework/sessions`: `16m` (`tmpfs_framework_sessions_mb`)
+  - `/var/www/app/storage/framework/views`: `32m` (`tmpfs_framework_views_mb`)
+- Total planned budget: `3 * 128 + 64 + 80 + 152 = 680 MB` (`88 MB` headroom inside `768m`).
 
-Example scale-up for a heavier single deployment:
-- `container_memory_mb: 1536`, `php_fpm_max_children: 8`, `php_memory_limit_mb: 160`, `php_opcache_mb: 96` (`8 * 160 + 96 + 80 = 1456 MB <= 1536 MB`).
+> **Important caveat:** PHP's `memory_limit` is a per-script userland allocation limit, **not** a strict OS process-memory cap. Real container RSS depends on workload, native extensions, shared memory, kernel accounting, and live tmpfs occupancy.
+
+Example scale-up for a heavier deployment:
+- `container_memory_mb: 1024`, `php_fpm_max_children: 4`, `php_memory_limit_mb: 128`, `php_opcache_mb: 64`, default `152m` tmpfs (`4 * 128 + 64 + 80 + 152 = 808 MB <= 1024 MB`).
+- `container_memory_mb: 1792`, `php_fpm_max_children: 8`, `php_memory_limit_mb: 160`, `php_opcache_mb: 96`, default `152m` tmpfs (`8 * 160 + 96 + 80 + 152 = 1608 MB <= 1792 MB`).
 
 ## Required PHP Extensions & Compatibility Detection
 Extensions included in the base image: `bcmath`, `ctype`, `curl`, `dom`, `fileinfo`, `gd`, `intl`, `json`, `mbstring`, `opcache`, `openssl`, `pdo`, `pdo_mysql`, `pdo_sqlite`, `session`, `sodium`, `tokenizer`, `xml`, `zip`.
