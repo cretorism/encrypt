@@ -2,7 +2,10 @@
 Description=Encrypt Platform Isolated Docker Engine
 Documentation=https://github.com/cretorism/encrypt
 # Coexists alongside any existing host docker.service without modifying or restarting it.
-# Depends strictly on Encrypt Platform's dedicated containerd socket.
+# Depends strictly on Encrypt Platform's dedicated containerd socket and sets bridge=none
+# in dockerd.json so it never creates or reuses docker0.
+# Note: Encrypt Platform does not directly edit firewall configuration. Docker bridge
+# networking may create host firewall/NAT rules when this daemon starts or creates networks.
 After=network-online.target local-fs.target encrypt-platform-containerd.service
 Requires=encrypt-platform-containerd.service
 Wants=network-online.target

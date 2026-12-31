@@ -2,9 +2,21 @@
 # Stage 5 mounts decrypted Laravel code read-only from RAM tmpfs into /var/www/app.
 FROM php:8.3-fpm-alpine
 
+# Install permanent runtime libraries only; compile PHP extensions using a
+# temporary virtual package group removed afterward to keep the image lean.
 RUN apk add --no-cache \
       nginx \
       supervisor \
+      curl \
+      icu-libs \
+      libzip \
+      libpng \
+      libjpeg-turbo \
+      freetype \
+      oniguruma \
+      sqlite-libs \
+    && apk add --no-cache --virtual .build-deps \
+      $PHPIZE_DEPS \
       icu-dev \
       libzip-dev \
       libpng-dev \
@@ -12,9 +24,8 @@ RUN apk add --no-cache \
       freetype-dev \
       oniguruma-dev \
       sqlite-dev \
-      curl \
     && docker-php-ext-configure gd --with-freetype --with-jpeg \
-    && docker-php-ext-install -j$(nproc) \
+    && docker-php-ext-install -j"$(nproc)" \
       bcmath \
       gd \
       intl \
@@ -23,7 +34,8 @@ RUN apk add --no-cache \
       pdo \
       pdo_mysql \
       pdo_sqlite \
-      zip
+      zip \
+    && apk del --no-network .build-deps
 
 # Dedicated unprivileged runtime identity matching client-runtime default (10001:10001).
 ARG ENCRYPT_UID=10001
@@ -48,13 +60,15 @@ COPY --chmod=0644 runtime/nginx.conf /etc/encrypt-runtime/nginx.conf
 COPY --chmod=0644 runtime/php-fpm.conf /etc/encrypt-runtime/php-fpm.conf
 COPY --chmod=0644 runtime/www.conf /etc/encrypt-runtime/www.conf
 COPY --chmod=0644 runtime/php.ini /usr/local/etc/php/conf.d/zz-encrypt-runtime.ini
+COPY --chmod=0644 runtime/health/runtime-health.php /etc/encrypt-runtime/health/runtime-health.php
 COPY --chmod=0755 runtime/entrypoint.sh /usr/local/bin/encrypt-runtime-entrypoint
 
 WORKDIR /var/www/app
 EXPOSE 8080
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8080/up || exit 1
+# Application-independent runtime healthcheck (Nginx -> PHP-FPM on internal 127.0.0.1:8081).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8081/healthz || exit 1
 
 # Run strictly without root privileges or capabilities.
 USER ${ENCRYPT_UID}:${ENCRYPT_GID}

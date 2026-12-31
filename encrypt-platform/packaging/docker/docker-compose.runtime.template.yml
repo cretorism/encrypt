@@ -1,4 +1,6 @@
 # Reference isolated runtime compose template (Stage 5).
+# AUTHORITATIVE SOURCE: `WriteIsolatedCompose` in client-runtime/internal/runtime/manager.go.
+# Keep this template aligned for documentation/review.
 # IMPORTANT: Executed against DOCKER_HOST=unix:///run/encrypt-platform/docker.sock
 # so the client VPS's existing Docker daemon and containers remain untouched.
 
@@ -17,8 +19,12 @@ services:
     pids_limit: 256
     ulimits:
       core: 0
+    environment:
+      ENCRYPT_PHP_FPM_MAX_CHILDREN: "4"
+      ENCRYPT_PHP_MEMORY_LIMIT_MB: "128"
+      ENCRYPT_PHP_OPCACHE_MB: "64"
     ports:
-      # STRICTLY localhost only — Cloudflare Tunnel routes public domain here.
+      # STRICTLY canonical IPv4 loopback only — Cloudflare Tunnel routes public domain here.
       - "127.0.0.1:18080:8080"
     volumes:
       # Decrypted Laravel application code residing on RAM-backed tmpfs (READ-ONLY)
@@ -48,7 +54,8 @@ services:
     memswap_limit: 768m
     cpus: "1.5"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/up"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 15s

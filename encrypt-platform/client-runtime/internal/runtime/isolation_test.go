@@ -72,12 +72,18 @@ func TestRenderIsolatedConfigsAndUnits(t *testing.T) {
 		}
 	}
 
-	dCfg := RenderIsolatedDockerdConfig()
+	dCfg := RenderIsolatedDockerdConfig(cfg)
 	// Must NOT duplicate flags passed via systemd ExecStart.
 	for _, forbiddenKey := range []string{`"hosts"`, `"data-root"`, `"exec-root"`, `"pidfile"`, `"containerd"`} {
 		if strings.Contains(dCfg, forbiddenKey) {
 			t.Fatalf("dockerd.json must not duplicate flag key %s:\n%s", forbiddenKey, dCfg)
 		}
+	}
+	if !strings.Contains(dCfg, `"bridge": "none"`) {
+		t.Fatalf("expected bridge=none in dockerd.json to avoid host docker0:\n%s", dCfg)
+	}
+	if !strings.Contains(dCfg, `"base": "10.244.0.0/16"`) {
+		t.Fatalf("expected default-address-pools base in dockerd.json:\n%s", dCfg)
 	}
 	if !strings.Contains(dCfg, `"no-new-privileges": true`) {
 		t.Fatalf("expected no-new-privileges in dockerd.json:\n%s", dCfg)
@@ -106,6 +112,8 @@ func TestRunDoctorChecks(t *testing.T) {
 	t.Run("all checks pass on healthy host", func(t *testing.T) {
 		probe := baseProbeForConfig(cfg)
 		probe.files["/proc/sys/fs/suid_dumpable"] = []byte("0\n")
+		probe.stats[ContainerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-containerd.service", mode: 0644}
+		probe.stats[DockerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-dockerd.service", mode: 0644}
 		runner := &fakeRunner{
 			fn: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
 				joined := strings.Join(args, " ")
@@ -126,6 +134,60 @@ func TestRunDoctorChecks(t *testing.T) {
 		checks := RunDoctor(context.Background(), cfg)
 		if DoctorHasFailures(checks) {
 			t.Fatalf("expected zero failures on healthy host, got: %+v", checks)
+		}
+		if got := SummarizeDoctorReadiness(checks); got != ReadinessReady {
+			t.Fatalf("expected readiness=%q, got %q", ReadinessReady, got)
+		}
+	})
+
+	t.Run("distinct readiness states", func(t *testing.T) {
+		// Services not installed
+		probeMissingUnits := baseProbeForConfig(cfg)
+		delete(probeMissingUnits.stats, cfg.DockerSocket)
+		setupFakes(t, &fakeRunner{}, probeMissingUnits)
+		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), cfg)); got != ReadinessServicesNotInstalled {
+			t.Fatalf("expected %q, got %q", ReadinessServicesNotInstalled, got)
+		}
+
+		// Services installed but stopped
+		probeStopped := baseProbeForConfig(cfg)
+		probeStopped.stats[ContainerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-containerd.service", mode: 0644}
+		probeStopped.stats[DockerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-dockerd.service", mode: 0644}
+		delete(probeStopped.stats, cfg.DockerSocket)
+		setupFakes(t, &fakeRunner{}, probeStopped)
+		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), cfg)); got != ReadinessServicesStopped {
+			t.Fatalf("expected %q, got %q", ReadinessServicesStopped, got)
+		}
+
+		// Compose unavailable
+		probeNoCompose := baseProbeForConfig(cfg)
+		probeNoCompose.stats[ContainerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-containerd.service", mode: 0644}
+		probeNoCompose.stats[DockerdSystemdUnitPath] = fakeFileInfo{name: "encrypt-platform-dockerd.service", mode: 0644}
+		setupFakes(t, &fakeRunner{
+			fn: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, " info "):
+					return []byte(cfg.DockerDataRoot + "\n"), nil
+				case strings.Contains(joined, "compose version"):
+					return []byte("unknown subcommand"), errors.New("exit status 1")
+				case strings.Contains(joined, "image inspect"):
+					return []byte("sha256:abc123\n"), nil
+				default:
+					return nil, nil
+				}
+			},
+		}, probeNoCompose)
+		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), cfg)); got != ReadinessComposeUnavailable {
+			t.Fatalf("expected %q, got %q", ReadinessComposeUnavailable, got)
+		}
+
+		// Network conflict
+		netCfg := *cfg
+		netCfg.DockerAddressPoolBase = "172.17.0.0/16"
+		setupFakes(t, &fakeRunner{}, probeNoCompose)
+		if got := SummarizeDoctorReadiness(RunDoctor(context.Background(), &netCfg)); got != ReadinessNetworkConflict {
+			t.Fatalf("expected %q, got %q", ReadinessNetworkConflict, got)
 		}
 	})
 

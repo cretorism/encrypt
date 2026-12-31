@@ -85,7 +85,7 @@ Usage:
   encrypt_platform activate <file.secure> [--license]                       Enroll VPS & obtain initial 14-day signed lease
   encrypt_platform open <file.secure> [--listen <127.0.0.1:port>]           Verify, lease, decrypt to tmpfs, run & supervise (mandatory)
   encrypt_platform daemon --artifact <file.secure> [--listen <addr>]        Alias for supervised open (systemd ExecStart)
-  encrypt_platform status [--slug <slug>] [--health-path </up>]             Show active lease & local healthcheck status
+  encrypt_platform status [--slug <slug>] [--health-path </path>]          Show active lease, runtime health & optional app healthcheck
   encrypt_platform renew <file.secure>                                      Force immediate 14-day lease renewal
   encrypt_platform stop --slug <slug>                                       Stop container, verify & wipe RAM tmpfs (keeps data)
   encrypt_platform uninstall                                                Remove config/dirs (preserves persistent data)`)
@@ -110,6 +110,9 @@ func cmdInstall(args []string) (int, error) {
 	}
 	cfg.ListenAddr = *listenAddr
 
+	if err := config.ValidateIPv4LoopbackAddr(cfg.ListenAddr); err != nil {
+		return spec.ExitUsage, err
+	}
 	if err := runtime.ValidateContainerIdentity(cfg); err != nil {
 		return spec.ExitGeneral, err
 	}
@@ -161,7 +164,7 @@ func cmdInstall(args []string) (int, error) {
 		if err := os.WriteFile(ctdCfgPath, []byte(runtime.RenderIsolatedContainerdConfig(cfg)), 0600); err != nil {
 			return spec.ExitGeneral, err
 		}
-		if err := os.WriteFile(dCfgPath, []byte(runtime.RenderIsolatedDockerdConfig()), 0600); err != nil {
+		if err := os.WriteFile(dCfgPath, []byte(runtime.RenderIsolatedDockerdConfig(cfg)), 0600); err != nil {
 			return spec.ExitGeneral, err
 		}
 		if err := os.WriteFile(filepath.Join(unitDir, "encrypt-platform-containerd.service"), []byte(runtime.RenderContainerdSystemdUnit(cfg, ctdBin, ctdCfgPath)), 0644); err != nil {
@@ -193,11 +196,13 @@ func cmdInstall(args []string) (int, error) {
 	if swaps, err := runtime.DetectActiveSwap(); err == nil && len(swaps) > 0 && !runtime.SupportsTmpfsNoSwap() {
 		fmt.Fprintf(os.Stderr, "warning: active swap detected (%s) and kernel lacks tmpfs noswap (<6.4); plaintext tmpfs pages could swap under memory pressure\n", strings.Join(swaps, ", "))
 	}
-	fmt.Println("Pre-flight OK: existing system Docker, containerd, swap, firewall, and sysctl were NOT modified.")
+	fmt.Println("Directories, config, and installation identity prepared (host is NOT deployment-ready yet).")
+	fmt.Println("Existing system Docker, containerd, swap, and sysctl were NOT modified.")
+	fmt.Println("Note: Encrypt Platform does not directly edit firewall configuration. Docker bridge networking may create host firewall/NAT rules when the isolated daemon starts or creates networks.")
 	fmt.Println("Next steps:")
-	fmt.Println("  1. Review/install isolated daemon services (see deployment/ubuntu/install-isolated-runtime.sh --print-only)")
-	fmt.Println("  2. Verify readiness with: encrypt_platform doctor --config " + *cfgPath)
-	fmt.Println("  3. Enroll Control Plane trust with: encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>")
+	fmt.Println("  1. Review/install isolated daemon services: deployment/ubuntu/install-isolated-runtime.sh --print-only")
+	fmt.Println("  2. Verify isolated runtime readiness: encrypt_platform doctor --config " + *cfgPath)
+	fmt.Println("  3. Enroll Control Plane trust: encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>")
 	return spec.ExitOK, nil
 }
 
@@ -215,8 +220,10 @@ func cmdDoctor(args []string) (int, error) {
 	for _, c := range checks {
 		fmt.Printf("[%-4s] %-28s %s\n", strings.ToUpper(c.Status), c.Name, c.Detail)
 	}
+	readiness := runtime.SummarizeDoctorReadiness(checks)
+	fmt.Printf("Readiness : %s\n", readiness)
 	if runtime.DoctorHasFailures(checks) {
-		return spec.ExitRuntimeMissing, errors.New("one or more required runtime readiness checks failed")
+		return spec.ExitRuntimeMissing, fmt.Errorf("runtime readiness check failed (state: %s)", readiness)
 	}
 	return spec.ExitOK, nil
 }
@@ -388,6 +395,9 @@ func cmdOpen(args []string) (int, error) {
 	}
 	if *listenOverride != "" {
 		cfg.ListenAddr = *listenOverride
+	}
+	if err := config.ValidateIPv4LoopbackAddr(cfg.ListenAddr); err != nil {
+		return spec.ExitUsage, err
 	}
 	if err := runtime.ValidateContainerIdentity(cfg); err != nil {
 		return spec.ExitGeneral, err
@@ -651,7 +661,7 @@ func superviseLoop(
 			}
 			state := "running"
 			errCode := ""
-			if err := runtime.CheckHealth(cfg.ListenAddr, parsed.Manifest.App.HealthcheckPath); err != nil {
+			if err := runtime.CheckContainerRuntimeHealth(ctx, cfg, slug); err != nil {
 				state = "degraded"
 				errCode = "HEALTHCHECK_FAILED"
 			}
@@ -756,8 +766,8 @@ func cmdStatus(args []string) (int, error) {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Config file path")
 	slug := fs.String("slug", "", "Project slug")
-	healthPath := fs.String("health-path", "/up", "Healthcheck path override")
-	listenOverride := fs.String("listen", "", "Optional loopback listen address override")
+	healthPath := fs.String("health-path", "", "Optional application-level HTTP healthcheck path (e.g. /up)")
+	listenOverride := fs.String("listen", "", "Optional IPv4 loopback listen address override")
 	if err := fs.Parse(args); err != nil {
 		return spec.ExitUsage, err
 	}
@@ -768,6 +778,9 @@ func cmdStatus(args []string) (int, error) {
 	if *listenOverride != "" {
 		cfg.ListenAddr = *listenOverride
 	}
+	if err := config.ValidateIPv4LoopbackAddr(cfg.ListenAddr); err != nil {
+		return spec.ExitUsage, err
+	}
 	if *slug != "" {
 		leasePath := filepath.Join(cfg.LeaseDir, *slug+".lease.json")
 		if lease, err := licensing.LoadLease(leasePath); err == nil {
@@ -777,11 +790,20 @@ func cmdStatus(args []string) (int, error) {
 		} else {
 			fmt.Printf("Project  : %s (no local lease)\n", *slug)
 		}
+		if err := runtime.CheckContainerRuntimeHealth(context.Background(), cfg, *slug); err != nil {
+			fmt.Printf("Runtime  : unhealthy (%v)\n", err)
+		} else {
+			fmt.Printf("Runtime  : healthy (Nginx + PHP-FPM)\n")
+		}
 	}
-	if err := runtime.CheckHealth(cfg.ListenAddr, *healthPath); err != nil {
-		fmt.Printf("Health   : unreachable on http://%s (%v)\n", cfg.ListenAddr, err)
-	} else {
-		fmt.Printf("Health   : OK on http://%s\n", cfg.ListenAddr)
+	if *healthPath != "" {
+		if err := runtime.CheckHealth(cfg.ListenAddr, *healthPath); err != nil {
+			fmt.Printf("App      : unreachable on http://%s%s (%v)\n", cfg.ListenAddr, *healthPath, err)
+		} else {
+			fmt.Printf("App      : OK on http://%s%s\n", cfg.ListenAddr, *healthPath)
+		}
+	} else if *slug == "" {
+		fmt.Printf("Health   : pass --slug <slug> for runtime health or --health-path </path> for app-level HTTP check\n")
 	}
 	return spec.ExitOK, nil
 }

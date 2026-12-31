@@ -17,6 +17,20 @@ type DoctorCheck struct {
 	Detail string
 }
 
+const (
+	ContainerdSystemdUnitPath = "/etc/systemd/system/encrypt-platform-containerd.service"
+	DockerdSystemdUnitPath    = "/etc/systemd/system/encrypt-platform-dockerd.service"
+
+	ReadinessReady                = "ready"
+	ReadinessPrerequisitesMissing = "prerequisites_missing"
+	ReadinessServicesNotInstalled = "services_not_installed"
+	ReadinessServicesStopped      = "services_stopped"
+	ReadinessIsolationFailed      = "isolation_failed"
+	ReadinessNetworkConflict      = "network_conflict"
+	ReadinessComposeUnavailable   = "compose_unavailable"
+	ReadinessRuntimeImageMissing  = "runtime_image_missing"
+)
+
 func EffectiveContainerdSocket(cfg *config.Config) string {
 	if cfg.ContainerdSocket != "" {
 		return cfg.ContainerdSocket
@@ -112,9 +126,13 @@ state = %q
 
 // RenderIsolatedDockerdConfig produces dockerd.json containing only non-flag directives
 // so CLI flags passed by systemd (--host, --data-root, --exec-root, --pidfile, --containerd)
-// never collide with daemon config keys.
-func RenderIsolatedDockerdConfig() string {
-	return `{
+// never collide with daemon config keys. It sets "bridge": "none" so the isolated daemon
+// never creates or reuses the host's docker0 interface, while Compose user-defined bridge
+// networks allocate from the dedicated non-overlapping default-address-pools range.
+func RenderIsolatedDockerdConfig(cfg *config.Config) string {
+	poolBase, poolSize := EffectiveDockerAddressPool(cfg)
+	return fmt.Sprintf(`{
+  "bridge": "none",
   "log-driver": "json-file",
   "log-opts": {
     "max-size": "10m",
@@ -124,8 +142,8 @@ func RenderIsolatedDockerdConfig() string {
   "live-restore": false,
   "default-address-pools": [
     {
-      "base": "10.244.0.0/16",
-      "size": 24
+      "base": %q,
+      "size": %d
     }
   ],
   "default-ulimits": {
@@ -136,7 +154,7 @@ func RenderIsolatedDockerdConfig() string {
     }
   }
 }
-`
+`, poolBase, poolSize)
 }
 
 // RenderContainerdSystemdUnit produces a systemd unit template for the isolated containerd daemon.
@@ -222,14 +240,81 @@ func DoctorHasFailures(checks []DoctorCheck) bool {
 	return false
 }
 
+// SummarizeDoctorReadiness classifies DoctorCheck outcomes into a single distinct readiness state.
+func SummarizeDoctorReadiness(checks []DoctorCheck) string {
+	status := make(map[string]string, len(checks))
+	for _, c := range checks {
+		status[c.Name] = c.Status
+	}
+	switch {
+	case status["binaries"] == "fail":
+		return ReadinessPrerequisitesMissing
+	case status["container_identity"] == "fail",
+		status["listen_addr"] == "fail",
+		status["php_memory_budget"] == "fail",
+		status["docker_isolation_paths"] == "fail",
+		status["containerd_isolation_paths"] == "fail":
+		return ReadinessIsolationFailed
+	case status["docker_network_isolation"] == "fail":
+		return ReadinessNetworkConflict
+	case status["isolated_services_installed"] == "fail":
+		return ReadinessServicesNotInstalled
+	case status["isolated_services_running"] == "fail":
+		return ReadinessServicesStopped
+	case status["isolated_dockerd"] == "fail":
+		return ReadinessIsolationFailed
+	case status["docker_compose"] == "fail":
+		return ReadinessComposeUnavailable
+	case status["runtime_image"] == "fail":
+		return ReadinessRuntimeImageMissing
+	case DoctorHasFailures(checks):
+		return ReadinessPrerequisitesMissing
+	default:
+		return ReadinessReady
+	}
+}
+
+func pathExists(path string) bool {
+	_, err := ActiveProbe.Lstat(path)
+	return err == nil
+}
+
 // RunDoctor executes read-only portability and isolation checks without modifying host state.
 func RunDoctor(ctx context.Context, cfg *config.Config) []DoctorCheck {
-	checks := make([]DoctorCheck, 0, 11)
+	checks := make([]DoctorCheck, 0, 16)
 
 	if err := ValidateContainerIdentity(cfg); err != nil {
 		checks = append(checks, DoctorCheck{Name: "container_identity", Status: "fail", Detail: err.Error()})
 	} else {
 		checks = append(checks, DoctorCheck{Name: "container_identity", Status: "pass", Detail: fmt.Sprintf("non-root %d:%d", cfg.ContainerUID, cfg.ContainerGID)})
+	}
+
+	if err := config.ValidateIPv4LoopbackAddr(cfg.ListenAddr); err != nil {
+		checks = append(checks, DoctorCheck{Name: "listen_addr", Status: "fail", Detail: err.Error()})
+	} else {
+		checks = append(checks, DoctorCheck{Name: "listen_addr", Status: "pass", Detail: fmt.Sprintf("canonical IPv4 loopback %s", cfg.ListenAddr)})
+	}
+
+	if err := config.ValidatePHPMemoryBudget(cfg); err != nil {
+		checks = append(checks, DoctorCheck{Name: "php_memory_budget", Status: "fail", Detail: err.Error()})
+	} else {
+		workers := cfg.PHPFpmMaxChildren
+		if workers == 0 {
+			workers = config.DefaultPHPFpmMaxChildren
+		}
+		memLimit := cfg.PHPMemoryLimitMB
+		if memLimit == 0 {
+			memLimit = config.DefaultPHPMemoryLimitMB
+		}
+		opcache := cfg.PHPOpcacheMB
+		if opcache == 0 {
+			opcache = config.DefaultPHPOpcacheMB
+		}
+		memMB := cfg.ContainerMemoryMB
+		if memMB == 0 {
+			memMB = config.DefaultContainerMemMB
+		}
+		checks = append(checks, DoctorCheck{Name: "php_memory_budget", Status: "pass", Detail: fmt.Sprintf("%d workers * %dM + %dM OPcache + %dM overhead <= %dM container limit", workers, memLimit, opcache, config.DefaultPHPRuntimeOverheadMB, memMB)})
 	}
 
 	if err := ValidateDockerIsolationPaths(cfg, false); err != nil {
@@ -242,6 +327,12 @@ func RunDoctor(ctx context.Context, cfg *config.Config) []DoctorCheck {
 		checks = append(checks, DoctorCheck{Name: "containerd_isolation_paths", Status: "fail", Detail: err.Error()})
 	} else {
 		checks = append(checks, DoctorCheck{Name: "containerd_isolation_paths", Status: "pass", Detail: fmt.Sprintf("socket=%s root=%s", EffectiveContainerdSocket(cfg), EffectiveContainerdRoot(cfg))})
+	}
+
+	if netSummary, err := CheckNetworkConflicts(ctx, cfg); err != nil {
+		checks = append(checks, DoctorCheck{Name: "docker_network_isolation", Status: "fail", Detail: err.Error()})
+	} else {
+		checks = append(checks, DoctorCheck{Name: "docker_network_isolation", Status: "pass", Detail: netSummary})
 	}
 
 	var missingBins []string
@@ -298,12 +389,43 @@ func RunDoctor(ctx context.Context, cfg *config.Config) []DoctorCheck {
 		checks = append(checks, DoctorCheck{Name: "suid_dumpable", Status: "warn", Detail: fmt.Sprintf("fs.suid_dumpable=%s (consider setting 0 as an explicit host hardening step)", strings.TrimSpace(string(rawDump)))})
 	}
 
+	ctdUnitOK := pathExists(ContainerdSystemdUnitPath)
+	dockerdUnitOK := pathExists(DockerdSystemdUnitPath)
+	unitsInstalled := ctdUnitOK && dockerdUnitOK
+	dockerSockExists := pathExists(cfg.DockerSocket)
+	ctdSockExists := pathExists(EffectiveContainerdSocket(cfg))
+
 	daemonOK := false
-	if err := VerifyDockerIsolation(ctx, cfg); err != nil {
-		checks = append(checks, DoctorCheck{Name: "isolated_dockerd", Status: "fail", Detail: err.Error()})
-	} else {
+	verifyErr := VerifyDockerIsolation(ctx, cfg)
+	if verifyErr == nil {
 		daemonOK = true
+		if unitsInstalled {
+			checks = append(checks, DoctorCheck{Name: "isolated_services_installed", Status: "pass", Detail: "encrypt-platform-containerd and encrypt-platform-dockerd systemd units present"})
+		} else {
+			checks = append(checks, DoctorCheck{Name: "isolated_services_installed", Status: "warn", Detail: "isolated daemon is reachable, but systemd unit files were not detected under /etc/systemd/system"})
+		}
+		checks = append(checks, DoctorCheck{Name: "isolated_services_running", Status: "pass", Detail: "isolated containerd and dockerd sockets responding"})
 		checks = append(checks, DoctorCheck{Name: "isolated_dockerd", Status: "pass", Detail: fmt.Sprintf("verified DockerRootDir=%s", cfg.DockerDataRoot)})
+	} else {
+		if !unitsInstalled {
+			var missingUnits []string
+			if !ctdUnitOK {
+				missingUnits = append(missingUnits, ContainerdSystemdUnitPath)
+			}
+			if !dockerdUnitOK {
+				missingUnits = append(missingUnits, DockerdSystemdUnitPath)
+			}
+			checks = append(checks, DoctorCheck{Name: "isolated_services_installed", Status: "fail", Detail: "missing systemd units: " + strings.Join(missingUnits, ", ") + " (run deployment/ubuntu/install-isolated-runtime.sh --apply)"})
+			checks = append(checks, DoctorCheck{Name: "isolated_services_running", Status: "warn", Detail: "skipped because isolated systemd services are not installed"})
+		} else {
+			checks = append(checks, DoctorCheck{Name: "isolated_services_installed", Status: "pass", Detail: "encrypt-platform-containerd and encrypt-platform-dockerd systemd units present"})
+			if !dockerSockExists || !ctdSockExists {
+				checks = append(checks, DoctorCheck{Name: "isolated_services_running", Status: "fail", Detail: fmt.Sprintf("isolated systemd services are installed but stopped (socket missing: docker=%t containerd=%t)", dockerSockExists, ctdSockExists)})
+			} else {
+				checks = append(checks, DoctorCheck{Name: "isolated_services_running", Status: "fail", Detail: fmt.Sprintf("isolated sockets exist, but daemon did not pass isolation check: %v", verifyErr)})
+			}
+		}
+		checks = append(checks, DoctorCheck{Name: "isolated_dockerd", Status: "fail", Detail: verifyErr.Error()})
 	}
 
 	if !daemonOK || dockerBin == "" {

@@ -214,15 +214,10 @@ func VerifyDockerIsolation(ctx context.Context, cfg *config.Config) error {
 	return nil
 }
 
-// CheckPortAvailable ensures the listen address is loopback-only and not already bound.
+// CheckPortAvailable ensures the listen address is a canonical IPv4 loopback address and not already bound.
 func CheckPortAvailable(listenAddr string) error {
-	host, _, err := net.SplitHostPort(listenAddr)
-	if err != nil {
-		return fmt.Errorf("invalid listen address %q: %w", listenAddr, err)
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("refusing non-loopback listen address %q (must bind loopback such as 127.0.0.1:18080)", listenAddr)
+	if err := config.ValidateIPv4LoopbackAddr(listenAddr); err != nil {
+		return err
 	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
@@ -585,7 +580,7 @@ func UnmountAndWipe(mountDir string) error {
 	return nil
 }
 
-// WriteIsolatedCompose emits a hardened non-root compose file strictly bound to loopback.
+// WriteIsolatedCompose emits a hardened non-root compose file strictly bound to IPv4 loopback.
 func WriteIsolatedCompose(cfg *config.Config, slug string, listenAddr string) (string, error) {
 	if err := ValidateSlug(slug); err != nil {
 		return "", err
@@ -596,6 +591,15 @@ func WriteIsolatedCompose(cfg *config.Config, slug string, listenAddr string) (s
 	if err := ValidateDockerIsolationPaths(cfg, false); err != nil {
 		return "", err
 	}
+	if err := config.ValidateIPv4LoopbackAddr(listenAddr); err != nil {
+		return "", err
+	}
+	if err := config.ValidateRuntimeImageRef(cfg.RuntimeImage); err != nil {
+		return "", err
+	}
+	if err := config.ValidatePHPMemoryBudget(cfg); err != nil {
+		return "", err
+	}
 	cpus := strings.TrimSpace(cfg.ContainerCPUs)
 	if !cpuPattern.MatchString(cpus) {
 		return "", fmt.Errorf("invalid container_cpus value: %q", cfg.ContainerCPUs)
@@ -603,6 +607,18 @@ func WriteIsolatedCompose(cfg *config.Config, slug string, listenAddr string) (s
 	memMB := cfg.ContainerMemoryMB
 	if memMB < 128 {
 		memMB = config.DefaultContainerMemMB
+	}
+	phpWorkers := cfg.PHPFpmMaxChildren
+	if phpWorkers == 0 {
+		phpWorkers = config.DefaultPHPFpmMaxChildren
+	}
+	phpMemMB := cfg.PHPMemoryLimitMB
+	if phpMemMB == 0 {
+		phpMemMB = config.DefaultPHPMemoryLimitMB
+	}
+	phpOpcacheMB := cfg.PHPOpcacheMB
+	if phpOpcacheMB == 0 {
+		phpOpcacheMB = config.DefaultPHPOpcacheMB
 	}
 	appDir := AppTmpfsPath(cfg, slug)
 	dataDir := AppDataPath(cfg, slug)
@@ -625,6 +641,10 @@ services:
     pids_limit: 256
     ulimits:
       core: 0
+    environment:
+      ENCRYPT_PHP_FPM_MAX_CHILDREN: "%d"
+      ENCRYPT_PHP_MEMORY_LIMIT_MB: "%d"
+      ENCRYPT_PHP_OPCACHE_MB: "%d"
     ports:
       - "%s:8080"
     volumes:
@@ -652,7 +672,15 @@ services:
     mem_limit: %dm
     memswap_limit: %dm
     cpus: "%s"
-`, ComposeProjectName(slug), cfg.RuntimeImage, uid, gid, listenAddr, appDir, dataDir, dataDir, dataDir,
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+`, ComposeProjectName(slug), cfg.RuntimeImage, uid, gid,
+		phpWorkers, phpMemMB, phpOpcacheMB,
+		listenAddr, appDir, dataDir, dataDir, dataDir,
 		uid, gid, uid, gid, uid, gid, uid, gid, uid, gid, uid, gid,
 		memMB, memMB, cpus)
 
@@ -812,12 +840,64 @@ func ShutdownDeployment(cfg *config.Config, slug string) error {
 	return nil
 }
 
+// CheckContainerRuntimeHealth verifies the container's internal application-independent
+// runtime healthcheck (Nginx + PHP-FPM on loopback 127.0.0.1:8081/healthz) reports "healthy".
+func CheckContainerRuntimeHealth(ctx context.Context, cfg *config.Config, slug string) error {
+	if err := ValidateSlug(slug); err != nil {
+		return err
+	}
+	if err := VerifyDockerIsolation(ctx, cfg); err != nil {
+		return err
+	}
+	ids, err := ListRunningContainers(ctx, cfg, slug)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return fmt.Errorf("no running container found for %s", slug)
+	}
+	dockerBin, err := ActiveProbe.ResolveBinary("docker")
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		cmdCtx, cancel := context.WithTimeout(ctx, DefaultDockerCmdTimeout)
+		out, inspectErr := ActiveRunner.Run(cmdCtx, SanitizedDockerEnv(cfg), dockerBin, dockerBaseArgs(cfg, "inspect", "--format", "{{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}", id)...)
+		cancel()
+		if inspectErr != nil {
+			return fmt.Errorf("failed inspecting runtime health for container %s: %s (%w)", id, strings.TrimSpace(string(out)), inspectErr)
+		}
+		status := strings.TrimSpace(string(out))
+		if status != "healthy" {
+			return fmt.Errorf("container %s runtime health is %q (expected \"healthy\")", id, status)
+		}
+	}
+	return nil
+}
+
+// CheckHealth performs an optional application-level HTTP healthcheck against an
+// IPv4 loopback address and explicit route path (such as /up).
+// Call CheckContainerRuntimeHealth for application-independent Nginx + PHP-FPM health.
 func CheckHealth(listenAddr, healthPath string) error {
+	if err := config.ValidateIPv4LoopbackAddr(listenAddr); err != nil {
+		return err
+	}
 	if healthPath == "" {
-		healthPath = "/up"
+		return errors.New("application healthcheck path must not be empty (use CheckContainerRuntimeHealth for runtime-only health)")
+	}
+	for _, r := range healthPath {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("healthcheck path contains control characters: %q", healthPath)
+		}
+	}
+	if strings.ContainsAny(healthPath, " \t\\#") {
+		return fmt.Errorf("healthcheck path contains disallowed characters: %q", healthPath)
 	}
 	if !strings.HasPrefix(healthPath, "/") {
 		healthPath = "/" + healthPath
+	}
+	if strings.HasPrefix(healthPath, "//") {
+		return fmt.Errorf("invalid healthcheck path: %q", healthPath)
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Get("http://" + listenAddr + healthPath)

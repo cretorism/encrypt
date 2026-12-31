@@ -4,60 +4,276 @@
 #
 # Safety guarantees:
 # - Defaults to --print-only (no host modifications unless --apply is passed).
+# - Refuses overwriting existing systemd units unless --upgrade is explicitly passed.
+# - Preserves operator-managed containerd.toml and dockerd.json (never overwrites silently).
+# - Validates required binaries, templates, JSON, and subnet/route conflicts before changes.
+# - Rolls back only files/services created or started by this invocation on failure.
 # - NEVER modifies, restarts, or contacts host docker.service or containerd.service.
 # - NEVER touches /var/run/docker.sock, /var/lib/docker, /run/containerd/containerd.sock,
 #   or /var/lib/containerd.
-# - NEVER disables swap, changes firewall rules, or modifies sysctl settings.
+# - NEVER disables swap or modifies sysctl settings.
+# - Note: Encrypt Platform does not directly edit firewall configuration. Docker bridge
+#   networking may create host firewall/NAT rules when the isolated daemon starts or
+#   creates Compose networks.
 set -euo pipefail
 
 MODE="print"
+UPGRADE="no"
 BUILD_IMAGE="no"
 IMAGE_TAG="encrypt-platform/php-runtime:8.3-v1"
+POOL_BASE="10.244.0.0/16"
+POOL_SIZE="24"
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ETC_DIR="/etc/encrypt-platform"
+BACKUP_ROOT="/var/lib/encrypt-platform/backups"
+SYSTEMD_DIR="/etc/systemd/system"
+CTD_UNIT_NAME="encrypt-platform-containerd.service"
+DOCKERD_UNIT_NAME="encrypt-platform-dockerd.service"
+CTD_UNIT_PATH="${SYSTEMD_DIR}/${CTD_UNIT_NAME}"
+DOCKERD_UNIT_PATH="${SYSTEMD_DIR}/${DOCKERD_UNIT_NAME}"
+CTD_CFG_PATH="${ETC_DIR}/containerd.toml"
+DOCKERD_CFG_PATH="${ETC_DIR}/dockerd.json"
+CTD_SOCK="/run/encrypt-platform/containerd.sock"
 DOCKER_SOCK="/run/encrypt-platform/docker.sock"
 DOCKER_ROOT="/var/lib/encrypt-platform/dockerd"
 DOCKER_CFG="/run/encrypt-platform/docker-config"
 TRUSTED_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 lookup_bin() {
   PATH="${TRUSTED_PATH}" command -v "$1" 2>/dev/null || true
 }
+
 CONTAINERD_BIN="$(lookup_bin containerd)"
 DOCKERD_BIN="$(lookup_bin dockerd)"
 DOCKER_BIN="$(lookup_bin docker)"
+SYSTEMCTL_BIN="$(lookup_bin systemctl)"
+INSTALL_BIN="$(lookup_bin install)"
+PYTHON3_BIN="$(lookup_bin python3)"
+IP_BIN="$(lookup_bin ip)"
+
+usage() {
+  cat <<EOF
+Usage: $0 [--print-only | --apply] [--upgrade] [--build-image] [--image=<tag>] [--pool-base=<cidr>] [--pool-size=<n>]
+
+Options:
+  --print-only         Show planned actions and pre-flight checks without modifying the host (default).
+  --apply              Install isolated containerd/dockerd services and verify isolation (requires root).
+  --upgrade            Allow replacing existing Encrypt Platform systemd units after creating backups.
+  --build-image        Build the shared non-root PHP/Nginx runtime image inside the isolated daemon.
+  --image=<tag>        Override runtime image tag (default: ${IMAGE_TAG}).
+  --pool-base=<cidr>   Dedicated RFC1918 pool base for Compose networks (default: ${POOL_BASE}).
+  --pool-size=<n>      Per-network subnet prefix length (default: ${POOL_SIZE}).
+EOF
+}
 
 for arg in "$@"; do
   case "$arg" in
     --apply) MODE="apply" ;;
     --print-only) MODE="print" ;;
+    --upgrade) UPGRADE="yes" ;;
     --build-image) BUILD_IMAGE="yes" ;;
     --image=*) IMAGE_TAG="${arg#*=}" ;;
+    --pool-base=*) POOL_BASE="${arg#*=}" ;;
+    --pool-size=*) POOL_SIZE="${arg#*=}" ;;
     --help|-h)
-      echo "Usage: $0 [--print-only | --apply] [--build-image] [--image=<tag>]"
+      usage
       exit 0
       ;;
     *)
       echo "error: unknown argument: $arg" >&2
+      usage >&2
       exit 2
       ;;
   esac
 done
 
+validate_image_tag() {
+  if [[ ! "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,254}$ ]] || [[ "$1" == *".."* ]]; then
+    echo "error: invalid image tag: $1" >&2
+    return 1
+  fi
+}
+
+validate_templates() {
+  local required=(
+    "${REPO_ROOT}/deployment/ubuntu/containerd.toml.example"
+    "${REPO_ROOT}/deployment/ubuntu/dockerd.json.example"
+    "${REPO_ROOT}/deployment/systemd/${CTD_UNIT_NAME}.example"
+    "${REPO_ROOT}/deployment/systemd/${DOCKERD_UNIT_NAME}.example"
+  )
+  if [[ "$BUILD_IMAGE" == "yes" ]]; then
+    required+=("${REPO_ROOT}/packaging/docker/Dockerfile.laravel.template")
+  fi
+  local f
+  for f in "${required[@]}"; do
+    if [[ ! -s "$f" ]]; then
+      echo "error: required template missing or empty: $f" >&2
+      return 1
+    fi
+  done
+}
+
+validate_network_and_json() {
+  if [[ -z "${PYTHON3_BIN}" ]]; then
+    echo "error: python3 is required to validate dockerd.json and subnet conflicts" >&2
+    return 1
+  fi
+  local ip_out=""
+  if [[ -n "${IP_BIN}" ]]; then
+    ip_out="$("${IP_BIN}" -4 -o addr show 2>/dev/null || true)"
+  fi
+  "${PYTHON3_BIN}" - "${REPO_ROOT}/deployment/ubuntu/dockerd.json.example" "${POOL_BASE}" "${POOL_SIZE}" "${ip_out}" "${DOCKERD_CFG_PATH}" <<'PY'
+import ipaddress
+import json
+import os
+import struct
+import sys
+
+template_path, pool_base, pool_size_raw, ip_addr_out, existing_cfg = sys.argv[1:6]
+
+# Validate template JSON syntax and required bridge isolation directive.
+with open(template_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+if data.get("bridge") != "none":
+    sys.exit("error: dockerd.json.example must set \"bridge\": \"none\" to avoid colliding with host docker0")
+
+# Validate existing operator config if present (never silently accept broken config).
+effective_base = pool_base
+effective_size_raw = pool_size_raw
+if os.path.exists(existing_cfg):
+    with open(existing_cfg, "r", encoding="utf-8") as fh:
+        existing = json.load(fh)
+    if existing.get("bridge") != "none":
+        sys.exit(f"error: existing {existing_cfg} does not set \"bridge\": \"none\"; update it manually to avoid docker0 collision")
+    pools = existing.get("default-address-pools") or []
+    if pools:
+        effective_base = str(pools[0].get("base", effective_base))
+        effective_size_raw = str(pools[0].get("size", effective_size_raw))
+
+try:
+    pool_size = int(effective_size_raw)
+except ValueError:
+    sys.exit(f"error: invalid pool size: {effective_size_raw}")
+
+try:
+    pool = ipaddress.IPv4Network(effective_base, strict=True)
+except ValueError as exc:
+    sys.exit(f"error: invalid canonical IPv4 CIDR pool_base '{effective_base}': {exc}")
+
+if pool.prefixlen < 8 or pool.prefixlen > 28:
+    sys.exit(f"error: pool_base prefix length must be between /8 and /28 (got {pool})")
+if pool_size < pool.prefixlen or pool_size > 28:
+    sys.exit(f"error: pool_size must be between {pool.prefixlen} and 28 (got {pool_size})")
+
+rfc1918 = [
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+]
+if not any(pool.subnet_of(block) for block in rfc1918):
+    sys.exit(f"error: pool_base {pool} must be inside RFC1918 private space")
+
+docker0_default = ipaddress.IPv4Network("172.17.0.0/16")
+if pool.overlaps(docker0_default):
+    sys.exit(f"error: pool_base {pool} overlaps default host docker0 subnet {docker0_default}")
+
+# Check kernel IPv4 routes from /proc/net/route.
+if os.path.exists("/proc/net/route"):
+    with open("/proc/net/route", "r", encoding="utf-8") as fh:
+        for idx, line in enumerate(fh):
+            if idx == 0:
+                continue
+            parts = line.split()
+            if len(parts) < 8:
+                continue
+            try:
+                dest_le = int(parts[1], 16)
+                mask_le = int(parts[7], 16)
+            except ValueError:
+                continue
+            if dest_le == 0 and mask_le == 0:
+                continue
+            dest_ip = ipaddress.IPv4Address(struct.pack("<I", dest_le))
+            mask_ip = ipaddress.IPv4Address(struct.pack("<I", mask_le))
+            try:
+                route_net = ipaddress.IPv4Network(f"{dest_ip}/{mask_ip}", strict=False)
+            except ValueError:
+                continue
+            if pool.overlaps(route_net):
+                sys.exit(f"error: pool_base {pool} conflicts with existing host route {route_net} ({parts[0]})")
+
+# Check active IPv4 interface addresses from `ip -4 -o addr show`.
+for line in ip_addr_out.splitlines():
+    parts = line.split()
+    for i in range(len(parts) - 1):
+        if parts[i] == "inet":
+            try:
+                iface_net = ipaddress.IPv4Interface(parts[i + 1]).network
+            except ValueError:
+                continue
+            if pool.overlaps(iface_net):
+                sys.exit(f"error: pool_base {pool} conflicts with host interface address {iface_net}")
+PY
+}
+
+check_conflicting_paths() {
+  local p
+  for p in \
+    "${CTD_SOCK}" \
+    "${DOCKER_SOCK}" \
+    "${ETC_DIR}" \
+    "/var/lib/encrypt-platform/containerd" \
+    "${DOCKER_ROOT}"; do
+    if [[ -L "$p" ]]; then
+      echo "error: refusing symlink at isolated path: $p" >&2
+      return 1
+    fi
+  done
+  for p in "${CTD_SOCK}" "${DOCKER_SOCK}"; do
+    if [[ -e "$p" && ! -S "$p" ]]; then
+      echo "error: path exists and is not a Unix socket: $p" >&2
+      return 1
+    fi
+  done
+}
+
+validate_image_tag "${IMAGE_TAG}"
+validate_templates
+
 if [[ "$MODE" == "print" ]]; then
   echo "Dry-run mode (--print-only). No files or services will be changed."
-  echo "Detected binaries:"
+  echo "Detected binaries (trusted PATH only):"
   echo "  containerd : ${CONTAINERD_BIN:-MISSING}"
   echo "  dockerd    : ${DOCKERD_BIN:-MISSING}"
   echo "  docker     : ${DOCKER_BIN:-MISSING}"
-  echo "Planned actions with --apply:"
-  echo "  1. Create isolated dirs (0700): /etc/encrypt-platform, /var/lib/encrypt-platform/{containerd,dockerd}, /run/encrypt-platform/{containerd-state,docker-exec,docker-config}"
-  echo "  2. Install /etc/encrypt-platform/containerd.toml and /etc/encrypt-platform/dockerd.json (0600, if absent)"
-  echo "  3. Install /etc/systemd/system/encrypt-platform-containerd.service and encrypt-platform-dockerd.service"
-  echo "  4. Run systemctl daemon-reload and enable --now ONLY encrypt-platform-containerd & encrypt-platform-dockerd"
-  echo "  5. Verify isolated daemon reports DockerRootDir == ${DOCKER_ROOT}"
+  echo "  systemctl  : ${SYSTEMCTL_BIN:-MISSING}"
+  echo "  install    : ${INSTALL_BIN:-MISSING}"
+  echo "  python3    : ${PYTHON3_BIN:-MISSING}"
+  echo "  ip         : ${IP_BIN:-MISSING (route check still uses /proc/net/route)}"
+  echo "Network isolation plan:"
+  echo "  default bridge : disabled (\"bridge\": \"none\" — never creates/reuses docker0)"
+  echo "  compose pool   : ${POOL_BASE} (/${POOL_SIZE} subnets)"
+  echo "Existing Encrypt Platform state:"
+  for path in "${CTD_UNIT_PATH}" "${DOCKERD_UNIT_PATH}" "${CTD_CFG_PATH}" "${DOCKERD_CFG_PATH}"; do
+    if [[ -e "$path" ]]; then
+      echo "  present : $path"
+    else
+      echo "  absent  : $path"
+    fi
+  done
+  echo "Planned actions with --apply (upgrade=${UPGRADE}):"
+  echo "  1. Validate binaries, templates, JSON, paths, and host route/interface subnet conflicts"
+  echo "  2. Create isolated dirs (0700): ${ETC_DIR}, /var/lib/encrypt-platform/{containerd,dockerd}, /run/encrypt-platform/{containerd-state,docker-exec,docker-config}"
+  echo "  3. Install ${CTD_CFG_PATH} and ${DOCKERD_CFG_PATH} (0600, ONLY if absent; existing configs preserved)"
+  echo "  4. Install ${CTD_UNIT_PATH} and ${DOCKERD_UNIT_PATH} (refuses overwrite unless --upgrade; backups written under ${BACKUP_ROOT})"
+  echo "  5. Run systemctl daemon-reload and enable --now ONLY encrypt-platform-containerd & encrypt-platform-dockerd"
+  echo "  6. Verify isolated daemon reports DockerRootDir == ${DOCKER_ROOT}"
   if [[ "$BUILD_IMAGE" == "yes" ]]; then
-    echo "  6. Build shared non-root runtime image ${IMAGE_TAG} from packaging/docker/Dockerfile.laravel.template"
+    echo "  7. Build shared non-root runtime image ${IMAGE_TAG} from packaging/docker/Dockerfile.laravel.template"
   fi
-  echo "Host system docker.service, containerd.service, swap, firewall, and sysctl will NOT be modified."
+  echo "Host system docker.service, containerd.service, swap, and sysctl will NOT be modified."
+  echo "Firewall disclosure: Encrypt Platform does not directly edit firewall configuration. Docker bridge networking may create host firewall/NAT rules when the isolated daemon starts or creates networks."
   exit 0
 fi
 
@@ -66,43 +282,225 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-for bin_name in containerd dockerd docker; do
-  if ! command -v "$bin_name" >/dev/null 2>&1; then
-    echo "error: required binary '$bin_name' not found in PATH" >&2
+for pair in \
+  "containerd:${CONTAINERD_BIN}" \
+  "dockerd:${DOCKERD_BIN}" \
+  "docker:${DOCKER_BIN}" \
+  "systemctl:${SYSTEMCTL_BIN}" \
+  "install:${INSTALL_BIN}" \
+  "python3:${PYTHON3_BIN}"; do
+  name="${pair%%:*}"
+  path="${pair#*:}"
+  if [[ -z "$path" || ! -x "$path" ]]; then
+    echo "error: required trusted binary '${name}' not found in ${TRUSTED_PATH}" >&2
     exit 1
   fi
 done
 
-install -d -m 0700 \
-  /etc/encrypt-platform \
-  /var/lib/encrypt-platform/containerd \
-  /var/lib/encrypt-platform/dockerd \
-  /run/encrypt-platform/containerd-state \
-  /run/encrypt-platform/docker-exec \
-  /run/encrypt-platform/docker-config
+check_conflicting_paths
+validate_network_and_json
 
-if [[ ! -f /etc/encrypt-platform/containerd.toml ]]; then
-  install -m 0600 "${REPO_ROOT}/deployment/ubuntu/containerd.toml.example" /etc/encrypt-platform/containerd.toml
+# Detect existing units and refuse overwriting them unless --upgrade is explicitly requested.
+UNITS_EXIST="no"
+if [[ -e "${CTD_UNIT_PATH}" || -e "${DOCKERD_UNIT_PATH}" ]]; then
+  UNITS_EXIST="yes"
+  if [[ "${UPGRADE}" != "yes" ]]; then
+    echo "error: existing Encrypt Platform systemd unit(s) detected. Refusing to overwrite without --upgrade." >&2
+    [[ -e "${CTD_UNIT_PATH}" ]] && echo "  found: ${CTD_UNIT_PATH}" >&2
+    [[ -e "${DOCKERD_UNIT_PATH}" ]] && echo "  found: ${DOCKERD_UNIT_PATH}" >&2
+    exit 1
+  fi
 fi
-if [[ ! -f /etc/encrypt-platform/dockerd.json ]]; then
-  install -m 0600 "${REPO_ROOT}/deployment/ubuntu/dockerd.json.example" /etc/encrypt-platform/dockerd.json
+
+# Capture pre-existing service states so rollback NEVER stops/disables pre-existing services.
+PRE_CTD_ACTIVE="no"
+PRE_DOCKERD_ACTIVE="no"
+PRE_CTD_ENABLED="no"
+PRE_DOCKERD_ENABLED="no"
+"${SYSTEMCTL_BIN}" is-active --quiet "${CTD_UNIT_NAME}" 2>/dev/null && PRE_CTD_ACTIVE="yes"
+"${SYSTEMCTL_BIN}" is-active --quiet "${DOCKERD_UNIT_NAME}" 2>/dev/null && PRE_DOCKERD_ACTIVE="yes"
+"${SYSTEMCTL_BIN}" is-enabled --quiet "${CTD_UNIT_NAME}" 2>/dev/null && PRE_CTD_ENABLED="yes"
+"${SYSTEMCTL_BIN}" is-enabled --quiet "${DOCKERD_UNIT_NAME}" 2>/dev/null && PRE_DOCKERD_ENABLED="yes"
+
+# Rollback tracking (scoped strictly to actions performed by THIS invocation).
+CREATED_FILES=()
+CREATED_DIRS=()
+BACKUP_DIR=""
+BACKUP_COPIES=()
+DID_DAEMON_RELOAD="no"
+STARTED_CTD="no"
+STARTED_DOCKERD="no"
+ENABLED_CTD="no"
+ENABLED_DOCKERD="no"
+INSTALL_COMPLETE="no"
+ROLLBACK_DONE="no"
+
+rollback() {
+  local exit_code=$?
+  if [[ "${INSTALL_COMPLETE}" == "yes" || "${exit_code}" -eq 0 || "${ROLLBACK_DONE}" == "yes" ]]; then
+    return "${exit_code}"
+  fi
+  ROLLBACK_DONE="yes"
+  echo "Installation failed (exit ${exit_code}); rolling back changes created by this run only..." >&2
+
+  if [[ "${STARTED_DOCKERD}" == "yes" ]]; then
+    "${SYSTEMCTL_BIN}" stop "${DOCKERD_UNIT_NAME}" 2>/dev/null || true
+  fi
+  if [[ "${ENABLED_DOCKERD}" == "yes" ]]; then
+    "${SYSTEMCTL_BIN}" disable "${DOCKERD_UNIT_NAME}" 2>/dev/null || true
+  fi
+  if [[ "${STARTED_CTD}" == "yes" ]]; then
+    "${SYSTEMCTL_BIN}" stop "${CTD_UNIT_NAME}" 2>/dev/null || true
+  fi
+  if [[ "${ENABLED_CTD}" == "yes" ]]; then
+    "${SYSTEMCTL_BIN}" disable "${CTD_UNIT_NAME}" 2>/dev/null || true
+  fi
+
+  local entry src dst
+  for entry in "${BACKUP_COPIES[@]}"; do
+    src="${entry%%::*}"
+    dst="${entry#*::}"
+    if [[ -f "$src" ]]; then
+      cp -p "$src" "$dst" 2>/dev/null || true
+    fi
+  done
+
+  local f
+  for f in "${CREATED_FILES[@]}"; do
+    rm -f "$f" 2>/dev/null || true
+  done
+
+  if [[ "${DID_DAEMON_RELOAD}" == "yes" ]]; then
+    "${SYSTEMCTL_BIN}" daemon-reload 2>/dev/null || true
+  fi
+
+  # Remove only directories newly created by this run (and only if still empty).
+  local idx
+  for (( idx=${#CREATED_DIRS[@]}-1 ; idx>=0 ; idx-- )); do
+    rmdir "${CREATED_DIRS[$idx]}" 2>/dev/null || true
+  done
+
+  echo "Rollback complete. Pre-existing services, existing data directories, host Docker/containerd, swap, and sysctl were NOT touched." >&2
+  return "${exit_code}"
+}
+trap rollback EXIT
+
+make_dir_tracked() {
+  local d="$1"
+  if [[ ! -d "$d" ]]; then
+    "${INSTALL_BIN}" -d -m 0700 "$d"
+    CREATED_DIRS+=("$d")
+  fi
+}
+
+echo "Firewall disclosure: Encrypt Platform does not directly edit firewall configuration. Docker bridge networking may create host firewall/NAT rules when the isolated daemon starts or creates networks."
+
+for d in \
+  "${ETC_DIR}" \
+  "/var/lib/encrypt-platform" \
+  "/var/lib/encrypt-platform/containerd" \
+  "${DOCKER_ROOT}" \
+  "/run/encrypt-platform" \
+  "/run/encrypt-platform/containerd-state" \
+  "/run/encrypt-platform/docker-exec" \
+  "${DOCKER_CFG}"; do
+  make_dir_tracked "$d"
+done
+
+# Create timestamped backup before replacing existing systemd units under --upgrade.
+if [[ "${UNITS_EXIST}" == "yes" ]]; then
+  TS="$(date -u +%Y%m%dT%H%M%SZ)"
+  BACKUP_DIR="${BACKUP_ROOT}/${TS}"
+  make_dir_tracked "${BACKUP_ROOT}"
+  make_dir_tracked "${BACKUP_DIR}"
+  for src in "${CTD_UNIT_PATH}" "${DOCKERD_UNIT_PATH}" "${CTD_CFG_PATH}" "${DOCKERD_CFG_PATH}"; do
+    if [[ -f "$src" ]]; then
+      cp -p "$src" "${BACKUP_DIR}/$(basename "$src")"
+      if [[ "$src" == "${CTD_UNIT_PATH}" || "$src" == "${DOCKERD_UNIT_PATH}" ]]; then
+        BACKUP_COPIES+=("${BACKUP_DIR}/$(basename "$src")::${src}")
+      fi
+    fi
+  done
+  echo "Backed up existing configuration/units to ${BACKUP_DIR}"
 fi
 
-# Adjust ExecStart binary paths if binaries live outside /usr/bin (e.g. /usr/local/bin).
-sed "s|/usr/bin/containerd|${CONTAINERD_BIN}|g" \
-  "${REPO_ROOT}/deployment/systemd/encrypt-platform-containerd.service.example" \
-  > /etc/systemd/system/encrypt-platform-containerd.service
-sed "s|/usr/bin/dockerd|${DOCKERD_BIN}|g" \
-  "${REPO_ROOT}/deployment/systemd/encrypt-platform-dockerd.service.example" \
-  > /etc/systemd/system/encrypt-platform-dockerd.service
-chmod 0644 /etc/systemd/system/encrypt-platform-containerd.service /etc/systemd/system/encrypt-platform-dockerd.service
+# Never overwrite operator-managed containerd.toml or dockerd.json silently.
+if [[ ! -f "${CTD_CFG_PATH}" ]]; then
+  "${INSTALL_BIN}" -m 0600 "${REPO_ROOT}/deployment/ubuntu/containerd.toml.example" "${CTD_CFG_PATH}"
+  CREATED_FILES+=("${CTD_CFG_PATH}")
+else
+  echo "Preserving existing operator-managed ${CTD_CFG_PATH}"
+fi
 
-systemctl daemon-reload
-systemctl enable --now encrypt-platform-containerd.service
-systemctl enable --now encrypt-platform-dockerd.service
+if [[ ! -f "${DOCKERD_CFG_PATH}" ]]; then
+  "${PYTHON3_BIN}" - "${REPO_ROOT}/deployment/ubuntu/dockerd.json.example" "${DOCKERD_CFG_PATH}" "${POOL_BASE}" "${POOL_SIZE}" <<'PY'
+import json
+import sys
+
+src, dst, pool_base, pool_size = sys.argv[1:5]
+with open(src, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+data["bridge"] = "none"
+data["default-address-pools"] = [{"base": pool_base, "size": int(pool_size)}]
+with open(dst, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+PY
+  chmod 0600 "${DOCKERD_CFG_PATH}"
+  CREATED_FILES+=("${DOCKERD_CFG_PATH}")
+else
+  echo "Preserving existing operator-managed ${DOCKERD_CFG_PATH}"
+fi
+
+# Install systemd units (safe binary-path substitution via escaped sed replacement).
+escape_sed() {
+  printf '%s' "$1" | sed 's/[&|\\]/\\&/g'
+}
+CTD_BIN_ESC="$(escape_sed "${CONTAINERD_BIN}")"
+DOCKERD_BIN_ESC="$(escape_sed "${DOCKERD_BIN}")"
+
+if [[ ! -e "${CTD_UNIT_PATH}" ]]; then
+  CREATED_FILES+=("${CTD_UNIT_PATH}")
+fi
+if [[ ! -e "${DOCKERD_UNIT_PATH}" ]]; then
+  CREATED_FILES+=("${DOCKERD_UNIT_PATH}")
+fi
+
+sed "s|/usr/bin/containerd|${CTD_BIN_ESC}|g" \
+  "${REPO_ROOT}/deployment/systemd/${CTD_UNIT_NAME}.example" \
+  > "${CTD_UNIT_PATH}"
+sed "s|/usr/bin/dockerd|${DOCKERD_BIN_ESC}|g" \
+  "${REPO_ROOT}/deployment/systemd/${DOCKERD_UNIT_NAME}.example" \
+  > "${DOCKERD_UNIT_PATH}"
+chmod 0644 "${CTD_UNIT_PATH}" "${DOCKERD_UNIT_PATH}"
+
+DID_DAEMON_RELOAD="yes"
+"${SYSTEMCTL_BIN}" daemon-reload
+
+if [[ "${PRE_CTD_ENABLED}" != "yes" ]]; then
+  "${SYSTEMCTL_BIN}" enable "${CTD_UNIT_NAME}"
+  ENABLED_CTD="yes"
+fi
+if [[ "${PRE_CTD_ACTIVE}" != "yes" ]]; then
+  "${SYSTEMCTL_BIN}" start "${CTD_UNIT_NAME}"
+  STARTED_CTD="yes"
+elif [[ "${UPGRADE}" == "yes" ]]; then
+  "${SYSTEMCTL_BIN}" restart "${CTD_UNIT_NAME}"
+fi
+
+if [[ "${PRE_DOCKERD_ENABLED}" != "yes" ]]; then
+  "${SYSTEMCTL_BIN}" enable "${DOCKERD_UNIT_NAME}"
+  ENABLED_DOCKERD="yes"
+fi
+if [[ "${PRE_DOCKERD_ACTIVE}" != "yes" ]]; then
+  "${SYSTEMCTL_BIN}" start "${DOCKERD_UNIT_NAME}"
+  STARTED_DOCKERD="yes"
+elif [[ "${UPGRADE}" == "yes" ]]; then
+  "${SYSTEMCTL_BIN}" restart "${DOCKERD_UNIT_NAME}"
+fi
 
 # Verify isolated daemon reports the expected data root strictly via sanitized env.
-ACTUAL_ROOT="$(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+ACTUAL_ROOT="$(env -i PATH="${TRUSTED_PATH}" \
   HOME="${DOCKER_CFG}" DOCKER_CONFIG="${DOCKER_CFG}" DOCKER_HOST="unix://${DOCKER_SOCK}" \
   "${DOCKER_BIN}" --host "unix://${DOCKER_SOCK}" info --format '{{.DockerRootDir}}')"
 
@@ -114,7 +512,7 @@ fi
 echo "Isolated Docker daemon verified (DockerRootDir=${ACTUAL_ROOT})."
 
 if [[ "$BUILD_IMAGE" == "yes" ]]; then
-  env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  env -i PATH="${TRUSTED_PATH}" \
     HOME="${DOCKER_CFG}" DOCKER_CONFIG="${DOCKER_CFG}" DOCKER_HOST="unix://${DOCKER_SOCK}" \
     "${DOCKER_BIN}" --host "unix://${DOCKER_SOCK}" build \
       -f "${REPO_ROOT}/packaging/docker/Dockerfile.laravel.template" \
@@ -123,4 +521,8 @@ if [[ "$BUILD_IMAGE" == "yes" ]]; then
   echo "Built shared non-root runtime image: ${IMAGE_TAG}"
 fi
 
-echo "Done. Existing host Docker/containerd, swap, firewall, and sysctl were NOT modified."
+INSTALL_COMPLETE="yes"
+trap - EXIT
+echo "Done. Existing host Docker/containerd, swap, and sysctl were NOT modified."
+echo "Note: Encrypt Platform does not directly edit firewall configuration. Docker bridge networking may have created host firewall/NAT rules for Compose networks."
+echo "Next step: run 'encrypt_platform doctor' to verify full readiness."

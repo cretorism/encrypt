@@ -21,13 +21,34 @@ Route the client's public domain to `http://127.0.0.1:18080` in the client's exi
 - **Non-root containers:** Workloads run as `10001:10001` (UID/GID `0` is refused) with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit: 256`, `ulimits.core: 0`, and `memswap_limit` equal to `mem_limit`.
 - **Memory & swap protection:** `MemAvailable` is checked against `tmpfs` size plus `min_available_memory_mb` (default `512` MB) before mounting. On kernels `>= 6.4`, `tmpfs` is mounted with `noswap`; on older kernels with active swap, startup emits a warning unless `require_no_swap: true` is set.
 - **Control-plane private keys:** Server key custody files (`/etc/encrypt-control-plane/keys/*.key`) must be regular non-symlink files with owner-only permissions (`0400` recommended; no group/world bits) owned by the service UID or root (configurable via `ENCRYPT_KEY_OWNER_UID`).
+- **Strict IPv4 loopback binding:** `listen_addr` must be a canonical IPv4 loopback address (`127.0.0.0/8`) with TCP port `1..65535` (default `127.0.0.1:18080`). Wildcards (`0.0.0.0`, `::`), IPv6 (`::1`), public IPs, and malformed values are rejected at config load/save and immediately before Compose generation.
 
-## Isolated Runtime Setup (Stage A4 — Opt-In)
-1. Preview planned actions without modifying the host:
+## Network Isolation & Host Firewall Interaction
+- Isolated `dockerd.json` sets `"bridge": "none"` so the isolated daemon never creates or reuses the host's `docker0` interface.
+- Compose user-defined bridge networks (`encp_<slug>_default`) allocate `/24` subnets from `default-address-pools` (default `10.244.0.0/16`, configurable via `--pool-base` / `--pool-size` and `docker_address_pool_base` / `docker_address_pool_size`).
+- Both `install-isolated-runtime.sh` and `encrypt_platform doctor` validate the pool against RFC1918 bounds, `172.17.0.0/16` (default `docker0`), kernel routes (`/proc/net/route`), and IPv4 interface addresses (`ip -4 -o addr show`), refusing conflicting configurations.
+- **Firewall disclosure:** Encrypt Platform does not directly edit firewall configuration. Docker bridge networking may create host firewall/NAT rules (`DOCKER*` chains) when the isolated daemon starts or creates networks.
+- **Inspecting rules (read-only):**
+  - `sudo iptables-save | grep -E 'DOCKER|10\.244\.'` (iptables/iptables-nft backends)
+  - `sudo nft list ruleset` (nftables backends)
+- **Safely removing only Encrypt Platform-owned networks:**
+  - First stop deployments (`encrypt_platform stop --slug <slug>`), which removes only that deployment's `encp_<slug>` Compose resources via `/run/encrypt-platform/docker.sock`.
+  - List isolated networks: `sudo DOCKER_HOST=unix:///run/encrypt-platform/docker.sock docker --host unix:///run/encrypt-platform/docker.sock network ls`
+  - Remove only `encp_*` networks via `/run/encrypt-platform/docker.sock`. Never run destructive cleanup against `/var/run/docker.sock`.
+
+## Coherent Installation Sequence (Stage A4 / A4.1)
+`encrypt_platform install` prepares config, directories, and device identity **only**; it does **not** install systemd daemons or build the runtime image, and the host is **not** deployment-ready until `encrypt_platform doctor` reports `Readiness : ready`.
+
+1. Preview isolated daemon setup without modifying the host:
    `./deployment/ubuntu/install-isolated-runtime.sh --print-only --build-image`
-2. Apply as root (installs ONLY `encrypt-platform-containerd` and `encrypt-platform-dockerd`; never touches host Docker/containerd, swap, firewall, or sysctl):
+2. Install isolated `encrypt-platform-containerd` and `encrypt-platform-dockerd` services and build the shared runtime image (requires root; refuses overwriting existing units without `--upgrade`; preserves operator-managed `containerd.toml`/`dockerd.json`; rolls back only resources created/started by the current run on failure; never touches host `docker.service`, `containerd.service`, swap, or sysctl):
    `sudo ./deployment/ubuntu/install-isolated-runtime.sh --apply --build-image`
-3. Verify portability and isolation readiness:
+   (To intentionally replace existing Encrypt Platform systemd units with timestamped backups under `/var/lib/encrypt-platform/backups/`, pass `--upgrade`.)
+3. Prepare runtime config, directories, and device identity:
+   `sudo encrypt_platform install --server https://license.example.com`
+   (Optional: pass `--write-runtime-assets` to generate reference configs/unit templates under `/etc/encrypt-platform/` without modifying `/etc/systemd/system/`.)
+4. Verify full readiness (read-only):
    `sudo encrypt_platform doctor --config /etc/encrypt-platform/config.json`
-4. You can also generate isolated configs and unit templates under `/etc/encrypt-platform/` without editing `/etc/systemd/system/`:
-   `sudo encrypt_platform install --server https://license.example.com --write-runtime-assets`
+   `doctor` distinctly reports: `prerequisites_missing`, `services_not_installed`, `services_stopped`, `isolation_failed`, `network_conflict`, `compose_unavailable`, `runtime_image_missing`, or `ready`.
+5. Enroll Control Plane trust (production requires key/fingerprint pinning):
+   `sudo encrypt_platform trust --server https://license.example.com --pin-fingerprint <sha256:...>`

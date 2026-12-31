@@ -109,18 +109,24 @@ func testConfig(t *testing.T) *config.Config {
 	t.Helper()
 	base := t.TempDir()
 	return &config.Config{
-		DockerSocket:      filepath.Join(base, "run", "docker.sock"),
-		DockerDataRoot:    filepath.Join(base, "data", "dockerd"),
-		DockerConfigDir:   filepath.Join(base, "run", "docker-config"),
-		RunRoot:           filepath.Join(base, "run"),
-		DataRoot:          filepath.Join(base, "data"),
-		RuntimeImage:      "encrypt-platform/php-runtime:8.3-v1",
-		MaxTmpfsMB:           512,
-		MinAvailableMemoryMB: 512,
-		ContainerMemoryMB:    768,
-		ContainerCPUs:     "1.5",
-		ContainerUID:      10001,
-		ContainerGID:      10001,
+		ListenAddr:            "127.0.0.1:18080",
+		DockerSocket:          filepath.Join(base, "run", "docker.sock"),
+		DockerDataRoot:        filepath.Join(base, "data", "dockerd"),
+		DockerConfigDir:       filepath.Join(base, "run", "docker-config"),
+		DockerAddressPoolBase: "10.244.0.0/16",
+		DockerAddressPoolSize: 24,
+		RunRoot:               filepath.Join(base, "run"),
+		DataRoot:              filepath.Join(base, "data"),
+		RuntimeImage:          "encrypt-platform/php-runtime:8.3-v1",
+		MaxTmpfsMB:            512,
+		MinAvailableMemoryMB:  512,
+		ContainerMemoryMB:     768,
+		ContainerCPUs:         "1.5",
+		ContainerUID:          10001,
+		ContainerGID:          10001,
+		PHPFpmMaxChildren:     4,
+		PHPMemoryLimitMB:      128,
+		PHPOpcacheMB:          64,
 	}
 }
 
@@ -512,6 +518,27 @@ func TestWriteIsolatedComposeNonRootHardened(t *testing.T) {
 		t.Fatal("expected GID 0 to be rejected")
 	}
 
+	// Refuse non-loopback, IPv6, and YAML injection listen addresses
+	for _, badListen := range []string{
+		"0.0.0.0:18080",
+		"192.168.1.5:18080",
+		"[::1]:18080",
+		"127.0.0.1:18080\n    privileged: true",
+		"127.0.0.1:18080\" # inject",
+	} {
+		if _, err := WriteIsolatedCompose(cfg, "acme-app", badListen); err == nil {
+			t.Fatalf("expected listen address %q to be rejected by WriteIsolatedCompose", badListen)
+		}
+	}
+
+	// Refuse oversized PHP-FPM memory budget
+	overBudget := *cfg
+	overBudget.PHPFpmMaxChildren = 8
+	overBudget.PHPMemoryLimitMB = 256
+	if _, err := WriteIsolatedCompose(&overBudget, "acme-app", "127.0.0.1:18080"); err == nil {
+		t.Fatal("expected over-budget PHP-FPM config to be rejected by WriteIsolatedCompose")
+	}
+
 	path, err := WriteIsolatedCompose(cfg, "acme-app", "127.0.0.1:18080")
 	if err != nil {
 		t.Fatalf("unexpected error generating compose: %v", err)
@@ -530,18 +557,83 @@ func TestWriteIsolatedComposeNonRootHardened(t *testing.T) {
 		`no-new-privileges:true`,
 		`pids_limit: 256`,
 		`core: 0`,
+		`ENCRYPT_PHP_FPM_MAX_CHILDREN: "4"`,
+		`ENCRYPT_PHP_MEMORY_LIMIT_MB: "128"`,
+		`ENCRYPT_PHP_OPCACHE_MB: "64"`,
 		`mem_limit: 768m`,
 		`memswap_limit: 768m`,
 		`uid=10001,gid=10001,nosuid,nodev,noexec`,
 		`"127.0.0.1:18080:8080"`,
+		`http://127.0.0.1:8081/healthz`,
 	} {
 		if !strings.Contains(yml, mustContain) {
 			t.Fatalf("expected compose YAML to contain %q:\n%s", mustContain, yml)
 		}
 	}
-	if strings.Contains(yml, "docker.sock") || strings.Contains(yml, "unless-stopped") {
+	if strings.Contains(yml, "docker.sock") || strings.Contains(yml, "unless-stopped") || strings.Contains(yml, "/up") {
 		t.Fatalf("compose YAML contains forbidden directive:\n%s", yml)
 	}
+}
+
+func TestCheckContainerRuntimeHealthAndCheckHealth(t *testing.T) {
+	cfg := testConfig(t)
+	probe := baseProbeForConfig(cfg)
+
+	t.Run("healthy runtime passes without Laravel /up", func(t *testing.T) {
+		runner := &fakeRunner{
+			fn: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, " info "):
+					return []byte(cfg.DockerDataRoot + "\n"), nil
+				case strings.Contains(joined, " ps -q "):
+					return []byte("ctr123\n"), nil
+				case strings.Contains(joined, " inspect "):
+					return []byte("healthy\n"), nil
+				default:
+					return nil, nil
+				}
+			},
+		}
+		setupFakes(t, runner, probe)
+		if err := CheckContainerRuntimeHealth(context.Background(), cfg, "acme-app"); err != nil {
+			t.Fatalf("expected healthy container runtime to pass, got: %v", err)
+		}
+	})
+
+	t.Run("unhealthy runtime fails when PHP-FPM probe fails", func(t *testing.T) {
+		runner := &fakeRunner{
+			fn: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, " info "):
+					return []byte(cfg.DockerDataRoot + "\n"), nil
+				case strings.Contains(joined, " ps -q "):
+					return []byte("ctr123\n"), nil
+				case strings.Contains(joined, " inspect "):
+					return []byte("unhealthy\n"), nil
+				default:
+					return nil, nil
+				}
+			},
+		}
+		setupFakes(t, runner, probe)
+		if err := CheckContainerRuntimeHealth(context.Background(), cfg, "acme-app"); err == nil {
+			t.Fatal("expected unhealthy container runtime to fail")
+		}
+	})
+
+	t.Run("CheckHealth rejects non-loopback and empty healthPath", func(t *testing.T) {
+		if err := CheckHealth("0.0.0.0:18080", "/up"); err == nil {
+			t.Fatal("expected CheckHealth to reject 0.0.0.0:18080")
+		}
+		if err := CheckHealth("127.0.0.1:18080", ""); err == nil {
+			t.Fatal("expected CheckHealth to reject empty healthPath")
+		}
+		if err := CheckHealth("127.0.0.1:18080", "/up\r\nInjected: 1"); err == nil {
+			t.Fatal("expected CheckHealth to reject CRLF in healthPath")
+		}
+	})
 }
 
 func TestMemoryAndSwapProtection(t *testing.T) {
