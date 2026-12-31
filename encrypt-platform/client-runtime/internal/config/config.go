@@ -22,6 +22,9 @@ const (
 	DefaultDockerSocket     = "/run/encrypt-platform/docker.sock"
 	DefaultDockerRoot       = "/var/lib/encrypt-platform/dockerd"
 	DefaultDockerConfigDir  = "/run/encrypt-platform/docker-config"
+	DefaultContainerdSocket = "/run/encrypt-platform/containerd.sock"
+	DefaultContainerdRoot   = "/var/lib/encrypt-platform/containerd"
+	DefaultContainerdState  = "/run/encrypt-platform/containerd-state"
 	DefaultListenAddr       = "127.0.0.1:18080"
 	DefaultMinAvailMemMB    = 512
 	DefaultContainerMemMB   = 768
@@ -43,6 +46,9 @@ type Config struct {
 	DockerSocket         string `json:"docker_socket"`
 	DockerDataRoot       string `json:"docker_data_root"`
 	DockerConfigDir      string `json:"docker_config_dir,omitempty"`
+	ContainerdSocket     string `json:"containerd_socket,omitempty"`
+	ContainerdRoot       string `json:"containerd_root,omitempty"`
+	ContainerdState      string `json:"containerd_state,omitempty"`
 	RuntimeImage         string `json:"runtime_image"`
 	DataRoot             string `json:"data_root"`
 	RunRoot              string `json:"run_root"`
@@ -69,6 +75,9 @@ func Default() *Config {
 		DockerSocket:         DefaultDockerSocket,
 		DockerDataRoot:       DefaultDockerRoot,
 		DockerConfigDir:      DefaultDockerConfigDir,
+		ContainerdSocket:     DefaultContainerdSocket,
+		ContainerdRoot:       DefaultContainerdRoot,
+		ContainerdState:      DefaultContainerdState,
 		RuntimeImage:         "encrypt-platform/php-runtime:8.3-v1",
 		DataRoot:             DefaultDataRoot,
 		RunRoot:              DefaultRunRoot,
@@ -144,6 +153,15 @@ func Load(path string) (*Config, error) {
 	if v := os.Getenv("ENCRYPT_DOCKER_CONFIG_DIR"); v != "" {
 		cfg.DockerConfigDir = v
 	}
+	if v := os.Getenv("ENCRYPT_CONTAINERD_SOCKET"); v != "" {
+		cfg.ContainerdSocket = v
+	}
+	if v := os.Getenv("ENCRYPT_CONTAINERD_ROOT"); v != "" {
+		cfg.ContainerdRoot = v
+	}
+	if v := os.Getenv("ENCRYPT_CONTAINERD_STATE"); v != "" {
+		cfg.ContainerdState = v
+	}
 	if v := os.Getenv("ENCRYPT_DATA_ROOT"); v != "" {
 		cfg.DataRoot = v
 	}
@@ -171,6 +189,15 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.DockerConfigDir == "" {
 		cfg.DockerConfigDir = filepath.Join(cfg.RunRoot, "docker-config")
+	}
+	if cfg.ContainerdSocket == "" {
+		cfg.ContainerdSocket = filepath.Join(cfg.RunRoot, "containerd.sock")
+	}
+	if cfg.ContainerdRoot == "" {
+		cfg.ContainerdRoot = DefaultContainerdRoot
+	}
+	if cfg.ContainerdState == "" {
+		cfg.ContainerdState = filepath.Join(cfg.RunRoot, "containerd-state")
 	}
 	return cfg, nil
 }

@@ -1,0 +1,24 @@
+# Isolated containerd configuration for Encrypt Platform.
+# Uses dedicated root, state, and socket paths — NEVER touches /var/lib/containerd
+# or /run/containerd/containerd.sock used by the host's existing container runtime.
+version = 2
+
+root = "/var/lib/encrypt-platform/containerd"
+state = "/run/encrypt-platform/containerd-state"
+
+[grpc]
+  address = "/run/encrypt-platform/containerd.sock"
+  uid = 0
+  gid = 0
+  max_recv_message_size = 16777216
+  max_send_message_size = 16777216
+
+[debug]
+  address = ""
+  level = "info"
+
+[metrics]
+  address = ""
+
+[plugins."io.containerd.grpc.v1.cri"]
+  disable = true

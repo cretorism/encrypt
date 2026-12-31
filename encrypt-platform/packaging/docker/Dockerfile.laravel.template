@@ -30,21 +30,35 @@ ARG ENCRYPT_UID=10001
 ARG ENCRYPT_GID=10001
 RUN addgroup -g ${ENCRYPT_GID} -S encryptapp \
     && adduser -u ${ENCRYPT_UID} -G encryptapp -S -D -H -s /sbin/nologin encryptapp \
-    && mkdir -p /var/www/app/bootstrap/cache \
+    && mkdir -p /etc/encrypt-runtime \
+                /var/www/app/bootstrap/cache \
                 /var/www/app/storage/app \
                 /var/www/app/storage/logs \
                 /var/www/app/storage/framework/cache \
                 /var/www/app/storage/framework/sessions \
                 /var/www/app/storage/framework/views \
-                /run/nginx /run/php-fpm /var/log/nginx \
-    && chown -R ${ENCRYPT_UID}:${ENCRYPT_GID} /var/www/app /run/nginx /run/php-fpm /var/log/nginx
+                /run/nginx /run/php-fpm /var/log/nginx /tmp/nginx /tmp/php-sessions \
+    && chown -R ${ENCRYPT_UID}:${ENCRYPT_GID} \
+                /var/www/app /run/nginx /run/php-fpm /var/log/nginx /tmp/nginx /tmp/php-sessions
+
+# Install complete unprivileged runtime configuration (read-only to container user).
+# Build context must be packaging/docker/.
+COPY --chmod=0644 runtime/supervisord.conf /etc/encrypt-runtime/supervisord.conf
+COPY --chmod=0644 runtime/nginx.conf /etc/encrypt-runtime/nginx.conf
+COPY --chmod=0644 runtime/php-fpm.conf /etc/encrypt-runtime/php-fpm.conf
+COPY --chmod=0644 runtime/www.conf /etc/encrypt-runtime/www.conf
+COPY --chmod=0644 runtime/php.ini /usr/local/etc/php/conf.d/zz-encrypt-runtime.ini
+COPY --chmod=0755 runtime/entrypoint.sh /usr/local/bin/encrypt-runtime-entrypoint
 
 WORKDIR /var/www/app
 EXPOSE 8080
 
-# Configure nginx/php-fpm to listen on unprivileged ports (8080 / 127.0.0.1:9000)
-# and run without requiring root privileges or capabilities.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8080/up || exit 1
+
+# Run strictly without root privileges or capabilities.
 USER ${ENCRYPT_UID}:${ENCRYPT_GID}
 
+# Entrypoint prepares ephemeral /tmp and /run subdirs, then execs supervisord as PID 1.
 # Runtime maps container port 8080 exclusively to loopback (e.g. 127.0.0.1:18080).
-CMD ["supervisord", "-c", "/etc/encrypt-runtime/supervisord.conf"]
+ENTRYPOINT ["/usr/local/bin/encrypt-runtime-entrypoint"]

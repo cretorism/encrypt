@@ -1,0 +1,26 @@
+[Unit]
+Description=Encrypt Platform Isolated containerd
+Documentation=https://github.com/cretorism/encrypt
+# Coexists alongside any existing host containerd.service without touching it.
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+Delegate=yes
+KillMode=process
+Restart=on-failure
+RestartSec=5
+LimitNPROC=infinity
+LimitCORE=0
+LimitNOFILE=65536
+TasksMax=infinity
+OOMScoreAdjust=-500
+RuntimeDirectory=encrypt-platform
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/encrypt-platform/containerd /run/encrypt-platform/containerd-state
+ExecStart=/usr/bin/containerd --config /etc/encrypt-platform/containerd.toml
+
+[Install]
+WantedBy=multi-user.target

@@ -41,6 +41,8 @@ func main() {
 		return
 	case "install":
 		code, err = cmdInstall(os.Args[2:])
+	case "doctor":
+		code, err = cmdDoctor(os.Args[2:])
 	case "trust":
 		code, err = cmdTrust(os.Args[2:])
 	case "activate":
@@ -75,17 +77,18 @@ func printUsage() {
 	fmt.Println(`Encrypt Platform Client Runtime (` + runtimeVersion + `)
 
 Usage:
-  encrypt_platform install [--server <url>]                               Create isolated dirs, config & device identity
-  encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>    Fetch & verify Control Plane trust bundle
-  encrypt_platform trust --server <url> --pin-key <base64>                Verify using pinned Ed25519 public key
-  encrypt_platform trust --server <url> --dev-insecure-tofu               DEV ONLY: unauthenticated first-use trust
-  encrypt_platform activate <file.secure> [--license]                     Enroll VPS & obtain initial 14-day signed lease
-  encrypt_platform open <file.secure> [--listen <127.0.0.1:port>]         Verify, lease, decrypt to tmpfs, run & supervise (mandatory)
-  encrypt_platform daemon --artifact <file.secure> [--listen <addr>]      Alias for supervised open (systemd ExecStart)
-  encrypt_platform status [--slug <slug>] [--health-path </up>]           Show active lease & local healthcheck status
-  encrypt_platform renew <file.secure>                                    Force immediate 14-day lease renewal
-  encrypt_platform stop --slug <slug>                                     Stop container, verify & wipe RAM tmpfs (keeps data)
-  encrypt_platform uninstall                                              Remove config/dirs (preserves persistent data)`)
+  encrypt_platform install [--server <url>] [--write-runtime-assets]        Create isolated dirs, config & device identity
+  encrypt_platform doctor [--config <path>]                                 Check host portability, isolation, RAM & image readiness
+  encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>      Fetch & verify Control Plane trust bundle
+  encrypt_platform trust --server <url> --pin-key <base64>                  Verify using pinned Ed25519 public key
+  encrypt_platform trust --server <url> --dev-insecure-tofu                 DEV ONLY: unauthenticated first-use trust
+  encrypt_platform activate <file.secure> [--license]                       Enroll VPS & obtain initial 14-day signed lease
+  encrypt_platform open <file.secure> [--listen <127.0.0.1:port>]           Verify, lease, decrypt to tmpfs, run & supervise (mandatory)
+  encrypt_platform daemon --artifact <file.secure> [--listen <addr>]        Alias for supervised open (systemd ExecStart)
+  encrypt_platform status [--slug <slug>] [--health-path </up>]             Show active lease & local healthcheck status
+  encrypt_platform renew <file.secure>                                      Force immediate 14-day lease renewal
+  encrypt_platform stop --slug <slug>                                       Stop container, verify & wipe RAM tmpfs (keeps data)
+  encrypt_platform uninstall                                                Remove config/dirs (preserves persistent data)`)
 }
 
 func cmdInstall(args []string) (int, error) {
@@ -93,6 +96,7 @@ func cmdInstall(args []string) (int, error) {
 	cfgPath := fs.String("config", config.DefaultConfigPath, "Config file path")
 	serverURL := fs.String("server", "", "Control Plane base URL (https://license.example.com)")
 	listenAddr := fs.String("listen", config.DefaultListenAddr, "Loopback listen address")
+	writeAssets := fs.Bool("write-runtime-assets", false, "Write isolated containerd.toml, dockerd.json, and systemd unit templates under the config directory (never modifies /etc/systemd/system)")
 	if err := fs.Parse(args); err != nil {
 		return spec.ExitUsage, err
 	}
@@ -112,13 +116,17 @@ func cmdInstall(args []string) (int, error) {
 	if err := runtime.ValidateDockerIsolationPaths(cfg, false); err != nil {
 		return spec.ExitGeneral, err
 	}
+	if err := runtime.ValidateContainerdIsolationPaths(cfg, false); err != nil {
+		return spec.ExitGeneral, err
+	}
 	// Pre-flight check: refuse non-loopback or occupied port; never touch existing Docker.
 	if err := runtime.CheckPortAvailable(cfg.ListenAddr); err != nil {
 		return spec.ExitPortConflict, err
 	}
 
+	cfgDir := filepath.Dir(*cfgPath)
 	for _, dir := range []string{
-		filepath.Dir(*cfgPath),
+		cfgDir,
 		cfg.IdentityDir,
 		cfg.RunRoot,
 		cfg.DataRoot,
@@ -127,10 +135,42 @@ func cmdInstall(args []string) (int, error) {
 		cfg.ArtifactDir,
 		cfg.DockerDataRoot,
 		cfg.DockerConfigDir,
+		runtime.EffectiveContainerdRoot(cfg),
+		runtime.EffectiveContainerdState(cfg),
 	} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return spec.ExitGeneral, fmt.Errorf("failed creating %s: %w", dir, err)
 		}
+	}
+
+	if *writeAssets {
+		ctdBin := "/usr/bin/containerd"
+		if resolved, err := runtime.ResolveTrustedBinary("containerd"); err == nil {
+			ctdBin = resolved
+		}
+		dBin := "/usr/bin/dockerd"
+		if resolved, err := runtime.ResolveTrustedBinary("dockerd"); err == nil {
+			dBin = resolved
+		}
+		ctdCfgPath := filepath.Join(cfgDir, "containerd.toml")
+		dCfgPath := filepath.Join(cfgDir, "dockerd.json")
+		unitDir := filepath.Join(cfgDir, "systemd")
+		if err := os.MkdirAll(unitDir, 0700); err != nil {
+			return spec.ExitGeneral, fmt.Errorf("failed creating %s: %w", unitDir, err)
+		}
+		if err := os.WriteFile(ctdCfgPath, []byte(runtime.RenderIsolatedContainerdConfig(cfg)), 0600); err != nil {
+			return spec.ExitGeneral, err
+		}
+		if err := os.WriteFile(dCfgPath, []byte(runtime.RenderIsolatedDockerdConfig()), 0600); err != nil {
+			return spec.ExitGeneral, err
+		}
+		if err := os.WriteFile(filepath.Join(unitDir, "encrypt-platform-containerd.service"), []byte(runtime.RenderContainerdSystemdUnit(cfg, ctdBin, ctdCfgPath)), 0644); err != nil {
+			return spec.ExitGeneral, err
+		}
+		if err := os.WriteFile(filepath.Join(unitDir, "encrypt-platform-dockerd.service"), []byte(runtime.RenderDockerdSystemdUnit(cfg, dBin, dCfgPath)), 0644); err != nil {
+			return spec.ExitGeneral, err
+		}
+		fmt.Printf("Wrote isolated runtime assets under %s (did NOT modify /etc/systemd/system).\n", cfgDir)
 	}
 
 	id, created, err := identity.Ensure(cfg.IdentityDir)
@@ -153,8 +193,31 @@ func cmdInstall(args []string) (int, error) {
 	if swaps, err := runtime.DetectActiveSwap(); err == nil && len(swaps) > 0 && !runtime.SupportsTmpfsNoSwap() {
 		fmt.Fprintf(os.Stderr, "warning: active swap detected (%s) and kernel lacks tmpfs noswap (<6.4); plaintext tmpfs pages could swap under memory pressure\n", strings.Join(swaps, ", "))
 	}
-	fmt.Println("Pre-flight OK: existing system Docker daemon and services were NOT modified.")
-	fmt.Println("Next: run `encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>` and start isolated dockerd on " + cfg.DockerSocket)
+	fmt.Println("Pre-flight OK: existing system Docker, containerd, swap, firewall, and sysctl were NOT modified.")
+	fmt.Println("Next steps:")
+	fmt.Println("  1. Review/install isolated daemon services (see deployment/ubuntu/install-isolated-runtime.sh --print-only)")
+	fmt.Println("  2. Verify readiness with: encrypt_platform doctor --config " + *cfgPath)
+	fmt.Println("  3. Enroll Control Plane trust with: encrypt_platform trust --server <url> --pin-fingerprint <sha256:...>")
+	return spec.ExitOK, nil
+}
+
+func cmdDoctor(args []string) (int, error) {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	cfgPath := fs.String("config", config.DefaultConfigPath, "Config file path")
+	if err := fs.Parse(args); err != nil {
+		return spec.ExitUsage, err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return spec.ExitGeneral, err
+	}
+	checks := runtime.RunDoctor(context.Background(), cfg)
+	for _, c := range checks {
+		fmt.Printf("[%-4s] %-28s %s\n", strings.ToUpper(c.Status), c.Name, c.Detail)
+	}
+	if runtime.DoctorHasFailures(checks) {
+		return spec.ExitRuntimeMissing, errors.New("one or more required runtime readiness checks failed")
+	}
 	return spec.ExitOK, nil
 }
 

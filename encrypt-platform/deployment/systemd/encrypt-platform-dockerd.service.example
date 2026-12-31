@@ -1,0 +1,38 @@
+[Unit]
+Description=Encrypt Platform Isolated Docker Engine
+Documentation=https://github.com/cretorism/encrypt
+# Coexists alongside any existing host docker.service without modifying or restarting it.
+# Depends strictly on Encrypt Platform's dedicated containerd socket.
+After=network-online.target local-fs.target encrypt-platform-containerd.service
+Requires=encrypt-platform-containerd.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+Delegate=yes
+KillMode=process
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=60
+LimitNPROC=infinity
+LimitCORE=0
+LimitNOFILE=65536
+TasksMax=infinity
+OOMScoreAdjust=-500
+RuntimeDirectory=encrypt-platform
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/encrypt-platform/dockerd /run/encrypt-platform/docker-exec /run/encrypt-platform/docker-config
+# Socket, data-root, exec-root, pidfile, and containerd socket are specified strictly
+# as flags here (NOT duplicated in dockerd.json) so dockerd starts cleanly.
+ExecStart=/usr/bin/dockerd \
+  --host=unix:///run/encrypt-platform/docker.sock \
+  --data-root=/var/lib/encrypt-platform/dockerd \
+  --exec-root=/run/encrypt-platform/docker-exec \
+  --pidfile=/run/encrypt-platform/dockerd.pid \
+  --containerd=/run/encrypt-platform/containerd.sock \
+  --config-file=/etc/encrypt-platform/dockerd.json
+
+[Install]
+WantedBy=multi-user.target

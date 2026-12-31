@@ -30,11 +30,14 @@ var (
 	slugPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,62}$`)
 	cpuPattern    = regexp.MustCompile(`^[0-9]+(\.[0-9]{1,2})?$`)
 	trustedBinDir = []string{"/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"}
-	// Known system Docker paths that Encrypt Platform must NEVER target.
+	// Known system Docker and containerd paths that Encrypt Platform must NEVER target.
 	forbiddenDockerPaths = []string{
 		"/var/run/docker.sock",
 		"/run/docker.sock",
 		"/var/lib/docker",
+		"/var/run/containerd/containerd.sock",
+		"/run/containerd/containerd.sock",
+		"/var/lib/containerd",
 	}
 )
 
