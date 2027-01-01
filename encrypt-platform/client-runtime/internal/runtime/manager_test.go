@@ -591,8 +591,10 @@ func TestWriteIsolatedComposeNonRootHardened(t *testing.T) {
 			t.Fatalf("expected compose YAML to contain %q:\n%s", mustContain, yml)
 		}
 	}
-	if strings.Contains(yml, "docker.sock") || strings.Contains(yml, "unless-stopped") || strings.Contains(yml, "/up") {
-		t.Fatalf("compose YAML contains forbidden directive:\n%s", yml)
+	for _, forbidden := range []string{"docker.sock", "unless-stopped", "/up", "network_mode", "network.host", "allow-insecure-entitlement"} {
+		if strings.Contains(yml, forbidden) {
+			t.Fatalf("compose YAML contains forbidden directive %q:\n%s", forbidden, yml)
+		}
 	}
 }
 

@@ -58,15 +58,47 @@ sudo DOCKER_HOST=unix:///run/encrypt-platform/docker.sock \
 
 When packaging an application, compare its `composer.json` `require` (`ext-*`) constraints (and `composer check-platform-reqs` on the developer/CI host) against the extension list above. Missing extensions (e.g., `ext-redis`, `ext-imagick`, `ext-pgsql`) must be added explicitly to `Dockerfile.laravel.template` (with runtime libs kept and `-dev` headers removed via `.build-deps`) before deploying that application.
 
-Build against the isolated daemon only (context must be `packaging/docker/`):
+## Building the Trusted Base Image with `"bridge": "none"`
+The isolated daemon keeps `"bridge": "none"` so it never creates or reuses `docker0`. Plain `docker build` uses Engine's default builder, which fails with `network bridge not found`.
+
+Instead, `deployment/ubuntu/install-isolated-runtime.sh --apply --build-image` creates a **temporary** Buildx `docker-container` builder pinned to `unix:///run/encrypt-platform/docker.sock` with `--driver-opt network=host` and `--buildkitd-flags '--allow-insecure-entitlement network.host'`, runs `buildx build --allow network.host --network host --load`, and removes the builder on both success and failure.
+
+- Host networking is scoped strictly to building this trusted, source-free PHP/Nginx base image (`Dockerfile.laravel.template`).
+- Deployed Laravel application containers **never** receive `network_mode: host`, `network.host`, or BuildKit entitlements; they run on user-defined Compose bridge networks bound solely to `127.0.0.1:<port>`.
+- No permanent or global privileged builder is left behind (the cached `moby/buildkit` image may remain inside `/var/lib/encrypt-platform/dockerd`).
+
+Manual equivalent (strictly isolated env & socket; always remove the builder afterward):
 
 ```bash
+BUILDER="encp-rtbuild-manual"
 sudo env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   HOME=/run/encrypt-platform/docker-config \
   DOCKER_CONFIG=/run/encrypt-platform/docker-config \
   DOCKER_HOST=unix:///run/encrypt-platform/docker.sock \
-  docker --host unix:///run/encrypt-platform/docker.sock build \
+  docker --host unix:///run/encrypt-platform/docker.sock buildx create \
+    --name "$BUILDER" \
+    --driver docker-container \
+    --driver-opt network=host \
+    --buildkitd-flags '--allow-insecure-entitlement network.host' \
+    unix:///run/encrypt-platform/docker.sock
+
+sudo env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  HOME=/run/encrypt-platform/docker-config \
+  DOCKER_CONFIG=/run/encrypt-platform/docker-config \
+  DOCKER_HOST=unix:///run/encrypt-platform/docker.sock \
+  docker --host unix:///run/encrypt-platform/docker.sock buildx build \
+    --builder "$BUILDER" \
+    --progress=plain \
+    --allow network.host \
+    --network host \
+    --load \
     -f packaging/docker/Dockerfile.laravel.template \
     -t encrypt-platform/php-runtime:8.3-v1 \
     packaging/docker
+
+sudo env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  HOME=/run/encrypt-platform/docker-config \
+  DOCKER_CONFIG=/run/encrypt-platform/docker-config \
+  DOCKER_HOST=unix:///run/encrypt-platform/docker.sock \
+  docker --host unix:///run/encrypt-platform/docker.sock buildx rm --force "$BUILDER"
 ```

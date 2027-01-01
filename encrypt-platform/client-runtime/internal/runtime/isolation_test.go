@@ -82,6 +82,11 @@ func TestRenderIsolatedConfigsAndUnits(t *testing.T) {
 	if !strings.Contains(dCfg, `"bridge": "none"`) {
 		t.Fatalf("expected bridge=none in dockerd.json to avoid host docker0:\n%s", dCfg)
 	}
+	for _, forbidden := range []string{`"network.host"`, `allow-insecure-entitlement`, `"network-mode"`} {
+		if strings.Contains(dCfg, forbidden) {
+			t.Fatalf("dockerd.json must not enable %s:\n%s", forbidden, dCfg)
+		}
+	}
 	if !strings.Contains(dCfg, `"base": "10.244.0.0/16"`) {
 		t.Fatalf("expected default-address-pools base in dockerd.json:\n%s", dCfg)
 	}

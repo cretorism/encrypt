@@ -12,9 +12,12 @@
 # - NEVER touches /var/run/docker.sock, /var/lib/docker, /run/containerd/containerd.sock,
 #   or /var/lib/containerd.
 # - NEVER disables swap or modifies sysctl settings.
-# - Note: Encrypt Platform does not directly edit firewall configuration. Docker bridge
-#   networking may create host firewall/NAT rules when the isolated daemon starts or
-#   creates Compose networks.
+# - Note: Encrypt Platform does not directly edit firewall rules or touch Tailscale.
+#   Docker bridge networking may create host firewall/NAT rules when the isolated daemon
+#   starts or creates Compose networks. On rollback of a daemon started by THIS run,
+#   cleanup removes only verified-empty Docker-owned chains and exact allowlisted jumps
+#   created after the pre-start snapshot, independently for IPv4 and IPv6, and fails
+#   closed if any unexpected rule or reference exists.
 set -euo pipefail
 
 MODE="print"
@@ -51,6 +54,14 @@ SYSTEMCTL_BIN="$(lookup_bin systemctl)"
 INSTALL_BIN="$(lookup_bin install)"
 PYTHON3_BIN="$(lookup_bin python3)"
 IP_BIN="$(lookup_bin ip)"
+IPTABLES_BIN="$(lookup_bin iptables-nft)"
+if [[ -z "${IPTABLES_BIN}" ]]; then
+  IPTABLES_BIN="$(lookup_bin iptables)"
+fi
+IP6TABLES_BIN="$(lookup_bin ip6tables-nft)"
+if [[ -z "${IP6TABLES_BIN}" ]]; then
+  IP6TABLES_BIN="$(lookup_bin ip6tables)"
+fi
 
 usage() {
   cat <<EOF
@@ -263,7 +274,289 @@ check_conflicting_paths() {
     fi
   done
 }
+run_isolated_docker() {
+  env -i PATH="${TRUSTED_PATH}" \
+    HOME="${DOCKER_CFG}" DOCKER_CONFIG="${DOCKER_CFG}" DOCKER_HOST="unix://${DOCKER_SOCK}" \
+    "${DOCKER_BIN}" --host "unix://${DOCKER_SOCK}" "$@"
+}
 
+cleanup_temp_builder() {
+  local name="${TEMP_BUILDER_NAME:-}"
+  if [[ -z "${name}" ]]; then
+    return 0
+  fi
+  TEMP_BUILDER_NAME=""
+  echo "Removing temporary Buildx builder: ${name}" >&2
+  if ! run_isolated_docker buildx rm --force "${name}"; then
+    echo "error: failed to remove temporary Buildx builder '${name}' (inspect manually via DOCKER_HOST=unix://${DOCKER_SOCK} DOCKER_CONFIG=${DOCKER_CFG} docker buildx ls)" >&2
+    return 1
+  fi
+  return 0
+}
+
+build_runtime_image() {
+  if ! run_isolated_docker buildx version >/dev/null 2>&1; then
+    echo "error: Docker Buildx plugin is required on the isolated Docker client to build ${IMAGE_TAG} while \"bridge\": \"none\" is set" >&2
+    return 1
+  fi
+
+  local builder_name="encp-rtbuild-$$-$(date -u +%Y%m%d%H%M%S)"
+  local build_rc=0
+  local cleanup_rc=0
+
+  # Record BEFORE calling create so partial registration still triggers cleanup.
+  TEMP_BUILDER_NAME="${builder_name}"
+  echo "Creating temporary isolated Buildx builder '${builder_name}' (driver=docker-container, network=host, allow-insecure-entitlement=network.host)..."
+  run_isolated_docker buildx create \
+    --name "${builder_name}" \
+    --driver docker-container \
+    --driver-opt network=host \
+    --buildkitd-flags '--allow-insecure-entitlement network.host' \
+    "unix://${DOCKER_SOCK}" || build_rc=$?
+  if (( build_rc != 0 )); then
+    cleanup_temp_builder || true
+    return "${build_rc}"
+  fi
+
+  echo "Building shared trusted runtime image '${IMAGE_TAG}' via temporary builder '${builder_name}'..."
+  run_isolated_docker buildx build \
+    --builder "${builder_name}" \
+    --progress=plain \
+    --allow network.host \
+    --network host \
+    --load \
+    -f "${REPO_ROOT}/packaging/docker/Dockerfile.laravel.template" \
+    -t "${IMAGE_TAG}" \
+    "${REPO_ROOT}/packaging/docker" || build_rc=$?
+  if (( build_rc != 0 )); then
+    cleanup_temp_builder || true
+    return "${build_rc}"
+  fi
+
+  cleanup_temp_builder || cleanup_rc=$?
+  if (( cleanup_rc != 0 )); then
+    return "${cleanup_rc}"
+  fi
+  return 0
+}
+
+# Read-only check returning "no" (no known Docker chains), "yes" (at least one exists),
+# or "unknown" (binary missing or inspection failed) for a single firewall family.
+snapshot_docker_firewall_family() {
+  local family="$1"
+  local bin="$2"
+  if [[ -z "${bin}" || ! -x "${bin}" ]]; then
+    echo "unknown"
+    return 0
+  fi
+  "${PYTHON3_BIN}" - "${family}" "${bin}" <<'PY'
+import subprocess
+import sys
+
+family, bin_path = sys.argv[1:3]
+table_chains = {
+    "filter": {
+        "DOCKER",
+        "DOCKER-BRIDGE",
+        "DOCKER-CT",
+        "DOCKER-FORWARD",
+        "DOCKER-INTERNAL",
+        "DOCKER-USER",
+        "DOCKER-ISOLATION-STAGE-1",
+        "DOCKER-ISOLATION-STAGE-2",
+    },
+    "nat": {"DOCKER"},
+}
+found = False
+for table, allowed in table_chains.items():
+    proc = subprocess.run(
+        [bin_path, "-w", "5", "-t", table, "-S"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or "").lower()
+        if "does not exist" in err or "no such file" in err or "incompatible" in err:
+            continue
+        print("unknown")
+        sys.exit(0)
+    for raw in proc.stdout.splitlines():
+        parts = raw.split()
+        if len(parts) >= 2 and parts[0] == "-N" and parts[1] in allowed:
+            found = True
+        elif len(parts) >= 2 and parts[0] == "-A":
+            for i in range(len(parts) - 1):
+                if parts[i] in ("-j", "-g") and parts[i + 1] in allowed:
+                    found = True
+print("yes" if found else "no")
+PY
+}
+
+# Guarded, fail-closed cleanup of empty Docker-owned chains and exact allowlisted jump rules
+# for a single firewall family (IPv4 or IPv6). Never flushes tables/chains and never touches ts-*.
+cleanup_docker_firewall_family() {
+  local family="$1"
+  local bin="$2"
+  local pre_state="$3"
+
+  if [[ "${pre_state}" != "no" ]]; then
+    echo "Skipping ${family} firewall cleanup (pre-start Docker chain state was '${pre_state}'; preserving pre-existing/unknown state)." >&2
+    return 0
+  fi
+  if [[ -z "${bin}" || ! -x "${bin}" ]]; then
+    echo "warning: ${family} firewall binary unavailable; skipping ${family} firewall cleanup." >&2
+    return 1
+  fi
+
+  # Hard precondition: neither the isolated Docker daemon nor host docker.service may be active.
+  if "${SYSTEMCTL_BIN}" is-active --quiet "${DOCKERD_UNIT_NAME}" 2>/dev/null; then
+    echo "error: refusing ${family} firewall cleanup because ${DOCKERD_UNIT_NAME} is still active." >&2
+    return 1
+  fi
+  if "${SYSTEMCTL_BIN}" is-active --quiet "docker.service" 2>/dev/null; then
+    echo "error: refusing ${family} firewall cleanup because host docker.service is active." >&2
+    return 1
+  fi
+
+  "${PYTHON3_BIN}" - "${family}" "${bin}" <<'PY'
+import shlex
+import subprocess
+import sys
+
+family, bin_path = sys.argv[1:3]
+
+table_chains = {
+    "filter": {
+        "DOCKER",
+        "DOCKER-BRIDGE",
+        "DOCKER-CT",
+        "DOCKER-FORWARD",
+        "DOCKER-INTERNAL",
+        "DOCKER-USER",
+        "DOCKER-ISOLATION-STAGE-1",
+        "DOCKER-ISOLATION-STAGE-2",
+    },
+    "nat": {"DOCKER"},
+}
+
+allowed_jumps = {
+    "filter": {
+        "-A FORWARD -j DOCKER-USER",
+        "-A FORWARD -j DOCKER-FORWARD",
+    },
+    "nat": {
+        "-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER",
+        "-A OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j DOCKER",
+    } if family == "ipv4" else {
+        "-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER",
+        "-A OUTPUT -m addrtype --dst-type LOCAL -j DOCKER",
+        "-A OUTPUT ! -d ::1/128 -m addrtype --dst-type LOCAL -j DOCKER",
+    },
+}
+
+errors = 0
+
+for table, docker_chains in table_chains.items():
+    proc = subprocess.run(
+        [bin_path, "-w", "5", "-t", table, "-S"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        low = err.lower()
+        if "does not exist" in low or "no such file" in low or "incompatible" in low:
+            continue
+        print(f"error: {family} {table} inspection failed ({bin_path} -t {table} -S): {err}", file=sys.stderr)
+        errors += 1
+        continue
+
+    existing_chains = []
+    chain_rules = {}
+    jumps_to_remove = []
+    unexpected = []
+
+    for raw in proc.stdout.splitlines():
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        parts = shlex.split(line)
+        if not parts:
+            continue
+        if parts[0] == "-N" and len(parts) >= 2:
+            name = parts[1]
+            if name.startswith("ts-"):
+                continue
+            if name in docker_chains:
+                existing_chains.append(name)
+                chain_rules.setdefault(name, [])
+            continue
+        if parts[0] != "-A" or len(parts) < 2:
+            continue
+
+        parent = parts[1]
+        # Never touch or consider deleting rules inside Tailscale chains.
+        targets = []
+        for i in range(len(parts) - 1):
+            if parts[i] in ("-j", "-g"):
+                targets.append(parts[i + 1])
+        refs_docker = any(t in docker_chains for t in targets)
+        refs_ts = parent.startswith("ts-") or any(t.startswith("ts-") for t in targets)
+
+        if parent in docker_chains:
+            # Fail closed if any Docker-owned chain is non-empty.
+            chain_rules.setdefault(parent, []).append(line)
+            unexpected.append(f"non-empty chain {parent}: {line}")
+            continue
+
+        if refs_docker:
+            if refs_ts:
+                unexpected.append(f"Tailscale-adjacent Docker reference preserved: {line}")
+                continue
+            if line in allowed_jumps[table]:
+                jumps_to_remove.append(parts)
+            else:
+                unexpected.append(f"unexpected Docker reference in {parent}: {line}")
+
+    if unexpected:
+        print(
+            f"error: refusing {family} {table} firewall cleanup (fail-closed); manual inspection required:",
+            file=sys.stderr,
+        )
+        for item in unexpected:
+            print(f"  - {item}", file=sys.stderr)
+        errors += 1
+        continue
+
+    if not existing_chains and not jumps_to_remove:
+        continue
+
+    # Phase 2a: delete ONLY exact allowlisted jump rules (never -F).
+    for parts in jumps_to_remove:
+        del_args = [bin_path, "-w", "5", "-t", table, "-D"] + parts[1:]
+        dproc = subprocess.run(del_args, capture_output=True, text=True)
+        if dproc.returncode != 0:
+            print(
+                f"error: failed removing {family} {table} jump {' '.join(parts[1:])}: {(dproc.stderr or '').strip()}",
+                file=sys.stderr,
+            )
+            errors += 1
+
+    # Phase 2b: delete ONLY empty allowlisted Docker-owned chains (never -F).
+    for chain in existing_chains:
+        if chain.startswith("ts-"):
+            continue
+        xproc = subprocess.run([bin_path, "-w", "5", "-t", table, "-X", chain], capture_output=True, text=True)
+        if xproc.returncode != 0:
+            print(
+                f"error: failed deleting empty {family} {table} chain {chain}: {(xproc.stderr or '').strip()}",
+                file=sys.stderr,
+            )
+            errors += 1
+
+sys.exit(1 if errors else 0)
+PY
+}
 validate_image_tag "${IMAGE_TAG}"
 validate_templates
 
@@ -277,6 +570,8 @@ if [[ "$MODE" == "print" ]]; then
   echo "  install    : ${INSTALL_BIN:-MISSING}"
   echo "  python3    : ${PYTHON3_BIN:-MISSING}"
   echo "  ip         : ${IP_BIN:-MISSING (REQUIRED for --apply network preflight)}"
+  echo "  iptables   : ${IPTABLES_BIN:-MISSING (optional; enables guarded IPv4 rollback cleanup)}"
+  echo "  ip6tables  : ${IP6TABLES_BIN:-MISSING (optional; enables guarded IPv6 rollback cleanup)}"
   echo "Network isolation plan:"
   echo "  default bridge : disabled (\"bridge\": \"none\" — never creates/reuses docker0)"
   echo "  compose pool   : ${POOL_BASE} (/${POOL_SIZE} subnets)"
@@ -296,10 +591,10 @@ if [[ "$MODE" == "print" ]]; then
   echo "  5. Run systemctl daemon-reload and enable --now ONLY encrypt-platform-containerd & encrypt-platform-dockerd"
   echo "  6. Verify isolated daemon reports DockerRootDir == ${DOCKER_ROOT}"
   if [[ "$BUILD_IMAGE" == "yes" ]]; then
-    echo "  7. Build shared non-root runtime image ${IMAGE_TAG} from packaging/docker/Dockerfile.laravel.template"
+    echo "  7. Build shared non-root runtime image ${IMAGE_TAG} using a temporary Buildx docker-container builder (scoped network.host entitlement; removed after build)"
   fi
-  echo "Host system docker.service, containerd.service, swap, and sysctl will NOT be modified."
-  echo "Firewall disclosure: Encrypt Platform does not directly edit firewall configuration. Docker bridge networking may create host firewall/NAT rules when the isolated daemon starts or creates networks."
+  echo "Host system docker.service, containerd.service, Tailscale, swap, and sysctl will NOT be modified."
+  echo "Firewall disclosure: Encrypt Platform does not directly edit firewall rules or touch Tailscale. Docker bridge networking may create host firewall/NAT rules when the isolated daemon starts or creates networks."
   exit 0
 fi
 
@@ -349,6 +644,9 @@ PRE_DOCKERD_ENABLED="no"
 "${SYSTEMCTL_BIN}" is-enabled --quiet "${CTD_UNIT_NAME}" 2>/dev/null && PRE_CTD_ENABLED="yes"
 "${SYSTEMCTL_BIN}" is-enabled --quiet "${DOCKERD_UNIT_NAME}" 2>/dev/null && PRE_DOCKERD_ENABLED="yes"
 
+PRE_IPT4_HAS_DOCKER_CHAINS="$(snapshot_docker_firewall_family ipv4 "${IPTABLES_BIN}")"
+PRE_IPT6_HAS_DOCKER_CHAINS="$(snapshot_docker_firewall_family ipv6 "${IP6TABLES_BIN}")"
+
 # Rollback tracking (scoped strictly to actions attempted/created by THIS invocation).
 # Attempt flags are set BEFORE invoking systemctl or replacing unit files so partial
 # failures returning non-zero are still rolled back accurately.
@@ -356,6 +654,7 @@ CREATED_FILES=()
 CREATED_DIRS=()
 BACKUP_DIR=""
 BACKUP_COPIES=()
+TEMP_BUILDER_NAME=""
 DID_DAEMON_RELOAD="no"
 CTD_UNIT_REPLACED="no"
 DOCKERD_UNIT_REPLACED="no"
@@ -384,10 +683,29 @@ rollback() {
 
   echo "Installation failed (exit ${exit_code}); rolling back changes attempted by this run only..." >&2
 
+  # Remove any temporary Buildx builder before stopping the isolated Docker daemon.
+  if [[ -n "${TEMP_BUILDER_NAME:-}" ]]; then
+    if ! cleanup_temp_builder; then
+      record_rb_err "failed to remove temporary Buildx builder"
+    fi
+  fi
+
   # Stop ONLY previously inactive services whose start was attempted (reverse dependency order).
   if [[ "${PRE_DOCKERD_ACTIVE}" != "yes" && "${DOCKERD_START_ATTEMPTED}" == "yes" ]]; then
     if ! "${SYSTEMCTL_BIN}" stop "${DOCKERD_UNIT_NAME}"; then
       record_rb_err "failed to stop ${DOCKERD_UNIT_NAME}"
+    else
+      # Guarded IPv4 & IPv6 cleanup of empty Docker-owned chains created by THIS run only.
+      if [[ "${PRE_IPT4_HAS_DOCKER_CHAINS:-unknown}" == "no" ]]; then
+        if ! cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "${PRE_IPT4_HAS_DOCKER_CHAINS}"; then
+          record_rb_err "IPv4 Docker firewall cleanup incomplete or refused (fail-closed)"
+        fi
+      fi
+      if [[ "${PRE_IPT6_HAS_DOCKER_CHAINS:-unknown}" == "no" ]]; then
+        if ! cleanup_docker_firewall_family ipv6 "${IP6TABLES_BIN}" "${PRE_IPT6_HAS_DOCKER_CHAINS}"; then
+          record_rb_err "IPv6 Docker firewall cleanup incomplete or refused (fail-closed)"
+        fi
+      fi
     fi
   fi
   # Disable ONLY previously disabled services whose enable was attempted.
@@ -589,9 +907,7 @@ elif [[ "${UPGRADE}" == "yes" ]]; then
 fi
 
 # Verify isolated daemon reports the expected data root strictly via sanitized env.
-ACTUAL_ROOT="$(env -i PATH="${TRUSTED_PATH}" \
-  HOME="${DOCKER_CFG}" DOCKER_CONFIG="${DOCKER_CFG}" DOCKER_HOST="unix://${DOCKER_SOCK}" \
-  "${DOCKER_BIN}" --host "unix://${DOCKER_SOCK}" info --format '{{.DockerRootDir}}')"
+ACTUAL_ROOT="$(run_isolated_docker info --format '{{.DockerRootDir}}')"
 
 if [[ "${ACTUAL_ROOT}" != "${DOCKER_ROOT}" ]]; then
   echo "error: isolation check failed; daemon reported '${ACTUAL_ROOT}', expected '${DOCKER_ROOT}'" >&2
@@ -601,17 +917,12 @@ fi
 echo "Isolated Docker daemon verified (DockerRootDir=${ACTUAL_ROOT})."
 
 if [[ "$BUILD_IMAGE" == "yes" ]]; then
-  env -i PATH="${TRUSTED_PATH}" \
-    HOME="${DOCKER_CFG}" DOCKER_CONFIG="${DOCKER_CFG}" DOCKER_HOST="unix://${DOCKER_SOCK}" \
-    "${DOCKER_BIN}" --host "unix://${DOCKER_SOCK}" build \
-      -f "${REPO_ROOT}/packaging/docker/Dockerfile.laravel.template" \
-      -t "${IMAGE_TAG}" \
-      "${REPO_ROOT}/packaging/docker"
+  build_runtime_image
   echo "Built shared non-root runtime image: ${IMAGE_TAG}"
 fi
 
 INSTALL_COMPLETE="yes"
 trap - EXIT
-echo "Done. Existing host Docker/containerd, swap, and sysctl were NOT modified."
-echo "Note: Encrypt Platform does not directly edit firewall configuration. Docker bridge networking may have created host firewall/NAT rules for Compose networks."
+echo "Done. Existing host Docker/containerd, Tailscale, swap, and sysctl were NOT modified."
+echo "Note: Encrypt Platform does not directly edit firewall rules or touch Tailscale. Docker bridge networking may have created host firewall/NAT rules for Compose networks."
 echo "Next step: run 'encrypt_platform doctor' to verify full readiness."
