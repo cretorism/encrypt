@@ -22,11 +22,11 @@ const (
 	ContainerdSystemdUnitPath = "/etc/systemd/system/encrypt-platform-containerd.service"
 	DockerdSystemdUnitPath    = "/etc/systemd/system/encrypt-platform-dockerd.service"
 
-	ReadinessReady                = "ready"
-	ReadinessPrerequisitesMissing = "prerequisites_missing"
-	ReadinessServicesNotInstalled = "services_not_installed"
-	ReadinessServicesStopped      = "services_stopped"
-	ReadinessIsolationFailed      = "isolation_failed"
+	ReadinessReady                  = "ready"
+	ReadinessPrerequisitesMissing   = "prerequisites_missing"
+	ReadinessServicesNotInstalled   = "services_not_installed"
+	ReadinessServicesStopped        = "services_stopped"
+	ReadinessIsolationFailed        = "isolation_failed"
 	ReadinessNetworkConflict        = "network_conflict"
 	ReadinessNetworkPreflightFailed = "network_preflight_failed"
 	ReadinessComposeUnavailable     = "compose_unavailable"
@@ -102,10 +102,15 @@ func ValidateContainerdIsolationPaths(cfg *config.Config, requireExistingSocket 
 func RenderIsolatedContainerdConfig(cfg *config.Config) string {
 	return fmt.Sprintf(`# Isolated containerd configuration for Encrypt Platform.
 # NEVER touches /var/lib/containerd or /run/containerd/containerd.sock.
-version = 2
+version = 3
 
 root = %q
 state = %q
+
+disabled_plugins = [
+  "io.containerd.cri.v1.runtime",
+  "io.containerd.cri.v1.images"
+]
 
 [grpc]
   address = %q
@@ -121,8 +126,6 @@ state = %q
 [metrics]
   address = ""
 
-[plugins."io.containerd.grpc.v1.cri"]
-  disable = true
 `, EffectiveContainerdRoot(cfg), EffectiveContainerdState(cfg), EffectiveContainerdSocket(cfg))
 }
 

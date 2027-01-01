@@ -15,28 +15,28 @@ import (
 )
 
 const (
-	DefaultConfigPath            = "/etc/encrypt-platform/config.json"
-	DefaultTrustPath             = "/etc/encrypt-platform/trust.json"
-	DefaultIdentityDir           = "/etc/encrypt-platform/identity"
-	DefaultRunRoot               = "/run/encrypt-platform"
-	DefaultDataRoot              = "/var/lib/encrypt-platform/data"
-	DefaultLeaseDir              = "/var/lib/encrypt-platform/leases"
-	DefaultStateDir              = "/var/lib/encrypt-platform/state"
-	DefaultArtifactDir           = "/var/lib/encrypt-platform/artifacts"
-	DefaultDockerSocket          = "/run/encrypt-platform/docker.sock"
-	DefaultDockerRoot            = "/var/lib/encrypt-platform/dockerd"
-	DefaultDockerConfigDir       = "/run/encrypt-platform/docker-config"
-	DefaultDockerAddressPoolBase = "10.244.0.0/16"
-	DefaultDockerAddressPoolSize = 24
-	DefaultContainerdSocket      = "/run/encrypt-platform/containerd.sock"
-	DefaultContainerdRoot        = "/var/lib/encrypt-platform/containerd"
-	DefaultContainerdState       = "/run/encrypt-platform/containerd-state"
-	DefaultListenAddr            = "127.0.0.1:18080"
-	DefaultMinAvailMemMB         = 512
-	DefaultContainerMemMB        = 768
-	DefaultContainerCPUs         = "1.5"
-	DefaultContainerUID          = 10001
-	DefaultContainerGID          = 10001
+	DefaultConfigPath               = "/etc/encrypt-platform/config.json"
+	DefaultTrustPath                = "/etc/encrypt-platform/trust.json"
+	DefaultIdentityDir              = "/etc/encrypt-platform/identity"
+	DefaultRunRoot                  = "/run/encrypt-platform"
+	DefaultDataRoot                 = "/var/lib/encrypt-platform/data"
+	DefaultLeaseDir                 = "/var/lib/encrypt-platform/leases"
+	DefaultStateDir                 = "/var/lib/encrypt-platform/state"
+	DefaultArtifactDir              = "/var/lib/encrypt-platform/artifacts"
+	DefaultDockerSocket             = "/run/encrypt-platform/docker.sock"
+	DefaultDockerRoot               = "/var/lib/encrypt-platform/dockerd"
+	DefaultDockerConfigDir          = "/run/encrypt-platform/docker-config"
+	DefaultDockerAddressPoolBase    = "10.244.0.0/16"
+	DefaultDockerAddressPoolSize    = 24
+	DefaultContainerdSocket         = "/run/encrypt-platform/containerd.sock"
+	DefaultContainerdRoot           = "/var/lib/encrypt-platform/containerd"
+	DefaultContainerdState          = "/run/encrypt-platform/containerd-state"
+	DefaultListenAddr               = "127.0.0.1:18080"
+	DefaultMinAvailMemMB            = 512
+	DefaultContainerMemMB           = 768
+	DefaultContainerCPUs            = "1.5"
+	DefaultContainerUID             = 10001
+	DefaultContainerGID             = 10001
 	DefaultPHPFpmMaxChildren        = 3
 	DefaultPHPMemoryLimitMB         = 128
 	DefaultPHPOpcacheMB             = 64
@@ -56,14 +56,14 @@ var (
 )
 
 type Config struct {
-	ServerURL             string `json:"server_url"`
-	ListenAddr            string `json:"listen_addr"`
-	MaxTmpfsMB            int    `json:"max_tmpfs_mb"`
-	MinAvailableMemoryMB  int    `json:"min_available_memory_mb,omitempty"`
-	ContainerMemoryMB     int    `json:"container_memory_mb,omitempty"`
-	ContainerCPUs         string `json:"container_cpus,omitempty"`
-	ContainerUID          int    `json:"container_uid,omitempty"`
-	ContainerGID          int    `json:"container_gid,omitempty"`
+	ServerURL                string `json:"server_url"`
+	ListenAddr               string `json:"listen_addr"`
+	MaxTmpfsMB               int    `json:"max_tmpfs_mb"`
+	MinAvailableMemoryMB     int    `json:"min_available_memory_mb,omitempty"`
+	ContainerMemoryMB        int    `json:"container_memory_mb,omitempty"`
+	ContainerCPUs            string `json:"container_cpus,omitempty"`
+	ContainerUID             int    `json:"container_uid,omitempty"`
+	ContainerGID             int    `json:"container_gid,omitempty"`
 	PHPFpmMaxChildren        int    `json:"php_fpm_max_children,omitempty"`
 	PHPMemoryLimitMB         int    `json:"php_memory_limit_mb,omitempty"`
 	PHPOpcacheMB             int    `json:"php_opcache_mb,omitempty"`
@@ -74,36 +74,36 @@ type Config struct {
 	TmpfsFrameworkSessionsMB int    `json:"tmpfs_framework_sessions_mb,omitempty"`
 	TmpfsFrameworkViewsMB    int    `json:"tmpfs_framework_views_mb,omitempty"`
 	RequireNoSwap            bool   `json:"require_no_swap,omitempty"`
-	DockerSocket          string `json:"docker_socket"`
-	DockerDataRoot        string `json:"docker_data_root"`
-	DockerConfigDir       string `json:"docker_config_dir,omitempty"`
-	DockerAddressPoolBase string `json:"docker_address_pool_base,omitempty"`
-	DockerAddressPoolSize int    `json:"docker_address_pool_size,omitempty"`
-	ContainerdSocket      string `json:"containerd_socket,omitempty"`
-	ContainerdRoot        string `json:"containerd_root,omitempty"`
-	ContainerdState       string `json:"containerd_state,omitempty"`
-	RuntimeImage          string `json:"runtime_image"`
-	DataRoot              string `json:"data_root"`
-	RunRoot               string `json:"run_root"`
-	IdentityDir           string `json:"identity_dir"`
-	TrustPath             string `json:"trust_path"`
-	LeaseDir              string `json:"lease_dir"`
-	StateDir              string `json:"state_dir"`
-	ArtifactDir           string `json:"artifact_dir"`
-	HeartbeatInterval     string `json:"heartbeat_interval"`
-	RenewCheckInterval    string `json:"renew_check_interval"`
-	AllowInsecureHTTP     bool   `json:"allow_insecure_http,omitempty"`
+	DockerSocket             string `json:"docker_socket"`
+	DockerDataRoot           string `json:"docker_data_root"`
+	DockerConfigDir          string `json:"docker_config_dir,omitempty"`
+	DockerAddressPoolBase    string `json:"docker_address_pool_base,omitempty"`
+	DockerAddressPoolSize    int    `json:"docker_address_pool_size,omitempty"`
+	ContainerdSocket         string `json:"containerd_socket,omitempty"`
+	ContainerdRoot           string `json:"containerd_root,omitempty"`
+	ContainerdState          string `json:"containerd_state,omitempty"`
+	RuntimeImage             string `json:"runtime_image"`
+	DataRoot                 string `json:"data_root"`
+	RunRoot                  string `json:"run_root"`
+	IdentityDir              string `json:"identity_dir"`
+	TrustPath                string `json:"trust_path"`
+	LeaseDir                 string `json:"lease_dir"`
+	StateDir                 string `json:"state_dir"`
+	ArtifactDir              string `json:"artifact_dir"`
+	HeartbeatInterval        string `json:"heartbeat_interval"`
+	RenewCheckInterval       string `json:"renew_check_interval"`
+	AllowInsecureHTTP        bool   `json:"allow_insecure_http,omitempty"`
 }
 
 func Default() *Config {
 	return &Config{
-		ListenAddr:            DefaultListenAddr,
-		MaxTmpfsMB:            512,
-		MinAvailableMemoryMB:  DefaultMinAvailMemMB,
-		ContainerMemoryMB:     DefaultContainerMemMB,
-		ContainerCPUs:         DefaultContainerCPUs,
-		ContainerUID:          DefaultContainerUID,
-		ContainerGID:          DefaultContainerGID,
+		ListenAddr:               DefaultListenAddr,
+		MaxTmpfsMB:               512,
+		MinAvailableMemoryMB:     DefaultMinAvailMemMB,
+		ContainerMemoryMB:        DefaultContainerMemMB,
+		ContainerCPUs:            DefaultContainerCPUs,
+		ContainerUID:             DefaultContainerUID,
+		ContainerGID:             DefaultContainerGID,
 		PHPFpmMaxChildren:        DefaultPHPFpmMaxChildren,
 		PHPMemoryLimitMB:         DefaultPHPMemoryLimitMB,
 		PHPOpcacheMB:             DefaultPHPOpcacheMB,
@@ -114,24 +114,24 @@ func Default() *Config {
 		TmpfsFrameworkSessionsMB: DefaultTmpfsFrameworkSessionsMB,
 		TmpfsFrameworkViewsMB:    DefaultTmpfsFrameworkViewsMB,
 		RequireNoSwap:            false,
-		DockerSocket:          DefaultDockerSocket,
-		DockerDataRoot:        DefaultDockerRoot,
-		DockerConfigDir:       DefaultDockerConfigDir,
-		DockerAddressPoolBase: DefaultDockerAddressPoolBase,
-		DockerAddressPoolSize: DefaultDockerAddressPoolSize,
-		ContainerdSocket:      DefaultContainerdSocket,
-		ContainerdRoot:        DefaultContainerdRoot,
-		ContainerdState:       DefaultContainerdState,
-		RuntimeImage:          "encrypt-platform/php-runtime:8.3-v1",
-		DataRoot:              DefaultDataRoot,
-		RunRoot:               DefaultRunRoot,
-		IdentityDir:           DefaultIdentityDir,
-		TrustPath:             DefaultTrustPath,
-		LeaseDir:              DefaultLeaseDir,
-		StateDir:              DefaultStateDir,
-		ArtifactDir:           DefaultArtifactDir,
-		HeartbeatInterval:     "6h",
-		RenewCheckInterval:    "1h",
+		DockerSocket:             DefaultDockerSocket,
+		DockerDataRoot:           DefaultDockerRoot,
+		DockerConfigDir:          DefaultDockerConfigDir,
+		DockerAddressPoolBase:    DefaultDockerAddressPoolBase,
+		DockerAddressPoolSize:    DefaultDockerAddressPoolSize,
+		ContainerdSocket:         DefaultContainerdSocket,
+		ContainerdRoot:           DefaultContainerdRoot,
+		ContainerdState:          DefaultContainerdState,
+		RuntimeImage:             "encrypt-platform/php-runtime:8.3-v1",
+		DataRoot:                 DefaultDataRoot,
+		RunRoot:                  DefaultRunRoot,
+		IdentityDir:              DefaultIdentityDir,
+		TrustPath:                DefaultTrustPath,
+		LeaseDir:                 DefaultLeaseDir,
+		StateDir:                 DefaultStateDir,
+		ArtifactDir:              DefaultArtifactDir,
+		HeartbeatInterval:        "6h",
+		RenewCheckInterval:       "1h",
 	}
 }
 

@@ -1,10 +1,15 @@
 # Isolated containerd configuration for Encrypt Platform.
 # Uses dedicated root, state, and socket paths — NEVER touches /var/lib/containerd
 # or /run/containerd/containerd.sock used by the host's existing container runtime.
-version = 2
+version = 3
 
 root = "/var/lib/encrypt-platform/containerd"
 state = "/run/encrypt-platform/containerd-state"
+
+disabled_plugins = [
+  "io.containerd.cri.v1.runtime",
+  "io.containerd.cri.v1.images"
+]
 
 [grpc]
   address = "/run/encrypt-platform/containerd.sock"
@@ -19,6 +24,3 @@ state = "/run/encrypt-platform/containerd-state"
 
 [metrics]
   address = ""
-
-[plugins."io.containerd.grpc.v1.cri"]
-  disable = true

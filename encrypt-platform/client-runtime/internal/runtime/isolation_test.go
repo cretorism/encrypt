@@ -66,6 +66,9 @@ func TestRenderIsolatedConfigsAndUnits(t *testing.T) {
 		`root = "/var/lib/encrypt-platform/containerd"`,
 		`state = "/run/encrypt-platform/containerd-state"`,
 		`address = "/run/encrypt-platform/containerd.sock"`,
+		`version = 3`,
+		`"io.containerd.cri.v1.runtime"`,
+		`"io.containerd.cri.v1.images"`,
 	} {
 		if !strings.Contains(ctdCfg, want) {
 			t.Fatalf("containerd.toml missing %q:\n%s", want, ctdCfg)
