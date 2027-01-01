@@ -61,9 +61,9 @@ When packaging an application, compare its `composer.json` `require` (`ext-*`) c
 ## Building the Trusted Base Image with `"bridge": "none"`
 The isolated daemon keeps `"bridge": "none"` so it never creates or reuses `docker0`. Plain `docker build` uses Engine's default builder, which fails with `network bridge not found`.
 
-Instead, `deployment/ubuntu/install-isolated-runtime.sh --apply --build-image` creates a **temporary** Buildx `docker-container` builder pinned to `unix:///run/encrypt-platform/docker.sock` with `--driver-opt network=host` and `--buildkitd-flags '--allow-insecure-entitlement network.host'`, runs `buildx build --allow network.host --network host --load`, and removes the builder on both success and failure.
+Instead, `deployment/ubuntu/install-isolated-runtime.sh --apply --build-image` creates a uniquely named **temporary** Buildx `docker-container` builder pinned to `unix:///run/encrypt-platform/docker.sock` (sanitized `env -i`, no `--use`) with `--driver-opt network=host` and `--buildkitd-flags '--allow-insecure-entitlement network.host'`, runs `buildx build --allow network.host --network host --load`, and removes the builder on both success and failure while preserving the original build exit code. If builder removal fails transiently, the builder name is retained so `rollback()` retries removal before stopping `encrypt-platform-dockerd.service`.
 
-- Host networking is scoped strictly to building this trusted, source-free PHP/Nginx base image (`Dockerfile.laravel.template`).
+- Host networking and `network.host` entitlement are restricted strictly to building this trusted, source-free PHP/Nginx base image (`Dockerfile.laravel.template`).
 - Deployed Laravel application containers **never** receive `network_mode: host`, `network.host`, or BuildKit entitlements; they run on user-defined Compose bridge networks bound solely to `127.0.0.1:<port>`.
 - No permanent or global privileged builder is left behind (the cached `moby/buildkit` image may remain inside `/var/lib/encrypt-platform/dockerd`).
 

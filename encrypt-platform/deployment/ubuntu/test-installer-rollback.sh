@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Safe mocked-command harness for install-isolated-runtime.sh:
 # - rollback() lifecycle & idempotency
-# - isolated temporary Buildx builder lifecycle & exit-code preservation
-# - guarded, fail-closed IPv4/IPv6 Docker firewall snapshot & cleanup (Tailscale-safe)
+# - isolated temporary Buildx builder lifecycle, exit-code preservation, and retry on rm failure
+# - guarded, fail-closed Docker 29 IPv4/IPv6 firewall snapshot & cleanup (Tailscale-safe)
+# - stateful mock iptables-nft/ip6tables-nft enforcing dependency-safe -D / -X ordering
 # Requires NO root, NO real systemd, NO Docker, and makes NO changes outside a temp dir.
+# NOTE: Mocked tests validate script logic only; they do NOT prove live firewall correctness.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +23,7 @@ targets = [
     "run_isolated_docker() {",
     "cleanup_temp_builder() {",
     "build_runtime_image() {",
+    "require_unit_inactive() {",
     "snapshot_docker_firewall_family() {",
     "cleanup_docker_firewall_family() {",
     "rollback() {",
@@ -69,9 +72,19 @@ cat > "${MOCK_BIN}/systemctl" <<'EOF'
 echo "systemctl $*" >> "${MOCK_LOG}"
 if [[ "$1" == "is-active" ]]; then
   unit="${@: -1}"
+  if [[ -n "${UNKNOWN_STATE_UNITS:-}" && ",${UNKNOWN_STATE_UNITS}," == *",${unit},"* ]]; then
+    echo "Failed to connect to bus: mock systemd error" >&2
+    exit 1
+  fi
+  if [[ -n "${ACTIVATING_UNITS:-}" && ",${ACTIVATING_UNITS}," == *",${unit},"* ]]; then
+    echo "activating"
+    exit 3
+  fi
   if [[ -n "${ACTIVE_UNITS:-}" && ",${ACTIVE_UNITS}," == *",${unit},"* ]]; then
+    echo "active"
     exit 0
   fi
+  echo "inactive"
   exit 3
 fi
 if [[ -n "${FAIL_SYSTEMCTL_MATCH:-}" && "$*" == *"${FAIL_SYSTEMCTL_MATCH}"* ]]; then
@@ -82,75 +95,134 @@ exit 0
 EOF
 chmod +x "${MOCK_BIN}/systemctl"
 
-cat > "${MOCK_BIN}/iptables-nft" <<'EOF'
+# Stateful mock for iptables-nft / ip6tables-nft:
+# Enforces real netfilter constraints (-X fails if chain non-empty or still referenced)
+# and applies -D / -X to the per-case fixture files so callers can inspect exact post-cleanup state.
+cat > "${MOCK_BIN}/mock_ipt.py" <<'PY'
+import os
+import shlex
+import sys
+
+def main():
+    name = sys.argv[1]
+    log_path = sys.argv[2]
+    fixture_dir = sys.argv[3]
+    fail_match = sys.argv[4]
+    args = sys.argv[5:]
+
+    cmd_line = f"{name} " + " ".join(args)
+    with open(log_path, "a", encoding="utf-8") as lf:
+        lf.write(cmd_line + "\n")
+
+    if fail_match and fail_match in cmd_line:
+        print(f"mock {name} failure: {cmd_line}", file=sys.stderr)
+        return 1
+
+    table = "filter"
+    i = 0
+    op = None
+    op_args = []
+    while i < len(args):
+        a = args[i]
+        if a == "-w":
+            i += 2
+            continue
+        if a == "-t":
+            table = args[i + 1]
+            i += 2
+            continue
+        if a in ("-S", "-D", "-X", "-F"):
+            op = a
+            op_args = args[i + 1:]
+            break
+        i += 1
+
+    if op == "-F":
+        print(f"mock {name}: forbidden flush (-F) attempted!", file=sys.stderr)
+        return 99
+
+    rules_file = os.path.join(fixture_dir, f"{table}.rules")
+    err_file = os.path.join(fixture_dir, f"{table}.err")
+
+    if op == "-S":
+        if os.path.exists(rules_file):
+            with open(rules_file, "r", encoding="utf-8") as rf:
+                sys.stdout.write(rf.read())
+            return 0
+        if os.path.exists(err_file):
+            with open(err_file, "r", encoding="utf-8") as ef:
+                sys.stderr.write(ef.read())
+            return 1
+        return 0
+
+    if not os.path.exists(rules_file):
+        print(f"{name}: table '{table}' does not exist", file=sys.stderr)
+        return 1
+
+    with open(rules_file, "r", encoding="utf-8") as rf:
+        lines = [ln.rstrip("\r\n") for ln in rf]
+
+    if op == "-D":
+        target = " ".join(["-A"] + op_args)
+        matched = False
+        new_lines = []
+        for ln in lines:
+            if not matched and " ".join(ln.split()) == target:
+                matched = True
+                continue
+            new_lines.append(ln)
+        if not matched:
+            print(f"{name}: Bad rule (does a matching rule exist in that chain?): {target}", file=sys.stderr)
+            return 1
+        with open(rules_file, "w", encoding="utf-8") as rf:
+            rf.write("\n".join(new_lines) + ("\n" if new_lines else ""))
+        return 0
+
+    if op == "-X":
+        if len(op_args) != 1:
+            print(f"{name}: invalid -X args: {op_args}", file=sys.stderr)
+            return 1
+        chain = op_args[0]
+        if f"-N {chain}" not in [" ".join(ln.split()) for ln in lines]:
+            print(f"{name}: No chain/target/match by that name: {chain}", file=sys.stderr)
+            return 1
+        for ln in lines:
+            norm = " ".join(ln.split())
+            if not norm:
+                continue
+            try:
+                parts = shlex.split(norm)
+            except ValueError:
+                continue
+            if parts and parts[0] == "-A" and len(parts) >= 2:
+                if parts[1] == chain:
+                    print(f"{name}: Directory not empty (chain {chain} has rule: {norm})", file=sys.stderr)
+                    return 1
+                for j in range(len(parts) - 1):
+                    if parts[j] in ("-j", "-g") and parts[j + 1] == chain:
+                        print(f"{name}: Too many links (chain {chain} referenced by: {norm})", file=sys.stderr)
+                        return 1
+        new_lines = [ln for ln in lines if " ".join(ln.split()) != f"-N {chain}"]
+        with open(rules_file, "w", encoding="utf-8") as rf:
+            rf.write("\n".join(new_lines) + ("\n" if new_lines else ""))
+        return 0
+
+    print(f"mock {name}: unsupported op {op!r} in {cmd_line}", file=sys.stderr)
+    return 2
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+
+cat > "${MOCK_BIN}/iptables-nft" <<EOF
 #!/usr/bin/env bash
-echo "iptables-nft $*" >> "${MOCK_IPT4_LOG}"
-table=""
-mode=""
-for ((i=1; i<=$#; i++)); do
-  arg="${!i}"
-  if [[ "$arg" == "-t" ]]; then
-    next=$((i+1))
-    table="${!next}"
-  elif [[ "$arg" == "-S" ]]; then
-    mode="show"
-  elif [[ "$arg" == "-D" || "$arg" == "-X" ]]; then
-    mode="mutate"
-  fi
-done
-if [[ "$mode" == "show" ]]; then
-  fixture="${IPT4_FIXTURE_DIR}/${table}.rules"
-  if [[ -f "${fixture}" ]]; then
-    cat "${fixture}"
-    exit 0
-  fi
-  if [[ -f "${IPT4_FIXTURE_DIR}/${table}.err" ]]; then
-    cat "${IPT4_FIXTURE_DIR}/${table}.err" >&2
-    exit 1
-  fi
-  exit 0
-fi
-if [[ -n "${FAIL_IPT4_MATCH:-}" && "$*" == *"${FAIL_IPT4_MATCH}"* ]]; then
-  echo "mock iptables-nft failure" >&2
-  exit 1
-fi
-exit 0
+exec python3 "${MOCK_BIN}/mock_ipt.py" "iptables-nft" "\${MOCK_IPT4_LOG}" "\${IPT4_FIXTURE_DIR}" "\${FAIL_IPT4_MATCH:-}" "\$@"
 EOF
 chmod +x "${MOCK_BIN}/iptables-nft"
 
-cat > "${MOCK_BIN}/ip6tables-nft" <<'EOF'
+cat > "${MOCK_BIN}/ip6tables-nft" <<EOF
 #!/usr/bin/env bash
-echo "ip6tables-nft $*" >> "${MOCK_IPT6_LOG}"
-table=""
-mode=""
-for ((i=1; i<=$#; i++)); do
-  arg="${!i}"
-  if [[ "$arg" == "-t" ]]; then
-    next=$((i+1))
-    table="${!next}"
-  elif [[ "$arg" == "-S" ]]; then
-    mode="show"
-  elif [[ "$arg" == "-D" || "$arg" == "-X" ]]; then
-    mode="mutate"
-  fi
-done
-if [[ "$mode" == "show" ]]; then
-  fixture="${IPT6_FIXTURE_DIR}/${table}.rules"
-  if [[ -f "${fixture}" ]]; then
-    cat "${fixture}"
-    exit 0
-  fi
-  if [[ -f "${IPT6_FIXTURE_DIR}/${table}.err" ]]; then
-    cat "${IPT6_FIXTURE_DIR}/${table}.err" >&2
-    exit 1
-  fi
-  exit 0
-fi
-if [[ -n "${FAIL_IPT6_MATCH:-}" && "$*" == *"${FAIL_IPT6_MATCH}"* ]]; then
-  echo "mock ip6tables-nft failure" >&2
-  exit 1
-fi
-exit 0
+exec python3 "${MOCK_BIN}/mock_ipt.py" "ip6tables-nft" "\${MOCK_IPT6_LOG}" "\${IPT6_FIXTURE_DIR}" "\${FAIL_IPT6_MATCH:-}" "\$@"
 EOF
 chmod +x "${MOCK_BIN}/ip6tables-nft"
 
@@ -180,6 +252,11 @@ assert_file_not_contains() {
   fi
 }
 
+extract_ts_lines() {
+  local dir="$1"
+  grep -E '(^-N ts-|ts-input|ts-forward|ts-postrouting|tailscale)' "${dir}/filter.rules" "${dir}/nat.rules" 2>/dev/null || true
+}
+
 run_case() {
   local name="$1"
   shift
@@ -204,10 +281,21 @@ run_case() {
 #!/usr/bin/env bash
 log_file='${MOCK_DOCKER_LOG}'
 fault_file='${case_dir}/docker.fault'
+rm_count_file='${case_dir}/docker_rm_count'
 echo "docker ENV[DOCKER_HOST=\${DOCKER_HOST:-}|DOCKER_CONFIG=\${DOCKER_CONFIG:-}|HOME=\${HOME:-}|DOCKER_CONTEXT=\${DOCKER_CONTEXT:-}] ARGS[\$*]" >> "\${log_file}"
 if [[ -f "\${fault_file}" ]]; then
   # shellcheck source=/dev/null
   source "\${fault_file}"
+  if [[ -n "\${FAIL_DOCKER_RM_ONCE:-}" && "\$*" == *"buildx rm --force"* ]]; then
+    count=0
+    [[ -f "\${rm_count_file}" ]] && count="\$(cat "\${rm_count_file}")"
+    count=\$((count + 1))
+    echo "\${count}" > "\${rm_count_file}"
+    if (( count == 1 )); then
+      echo "mock docker rm transient failure" >&2
+      exit "\${FAIL_DOCKER_RM_EXIT:-9}"
+    fi
+  fi
   if [[ -n "\${FAIL_DOCKER_MATCH:-}" && "\$*" == *"\${FAIL_DOCKER_MATCH}"* ]]; then
     echo "mock docker failure: \$*" >&2
     exit "\${FAIL_DOCKER_EXIT:-1}"
@@ -265,7 +353,8 @@ EOF
   echo "PASS [${name}]"
 }
 
-write_empty_docker_and_ts_v4() {
+# Realistic Docker 29 IPv4 topology with internal DOCKER-FORWARD references + Tailscale rules.
+write_docker29_and_ts_v4() {
   local dir="$1"
   cat > "${dir}/filter.rules" <<'EOF'
 -P INPUT ACCEPT
@@ -283,7 +372,15 @@ write_empty_docker_and_ts_v4() {
 -A FORWARD -j ts-forward
 -A FORWARD -j DOCKER-USER
 -A FORWARD -j DOCKER-FORWARD
--A ts-forward -i tailscale0 -j ACCEPT
+-A DOCKER-FORWARD -j DOCKER-CT
+-A DOCKER-FORWARD -j DOCKER-INTERNAL
+-A DOCKER-FORWARD -j DOCKER-BRIDGE
+-A ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000
+-A ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+-A ts-forward -s 100.64.0.0/10 -o tailscale0 -j DROP
+-A ts-forward -o tailscale0 -j ACCEPT
+-A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j RETURN
+-A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP
 -A ts-input -i tailscale0 -j ACCEPT
 EOF
   cat > "${dir}/nat.rules" <<'EOF'
@@ -296,10 +393,12 @@ EOF
 -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
 -A OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j DOCKER
 -A POSTROUTING -j ts-postrouting
+-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 EOF
 }
 
-write_empty_docker_and_ts_v6() {
+# Realistic Docker 29 IPv6 topology with internal DOCKER-FORWARD references + Tailscale rules.
+write_docker29_and_ts_v6() {
   local dir="$1"
   cat > "${dir}/filter.rules" <<'EOF'
 -P INPUT ACCEPT
@@ -317,7 +416,12 @@ write_empty_docker_and_ts_v6() {
 -A FORWARD -j ts-forward
 -A FORWARD -j DOCKER-USER
 -A FORWARD -j DOCKER-FORWARD
--A ts-forward -i tailscale0 -j ACCEPT
+-A DOCKER-FORWARD -j DOCKER-CT
+-A DOCKER-FORWARD -j DOCKER-INTERNAL
+-A DOCKER-FORWARD -j DOCKER-BRIDGE
+-A ts-forward -i tailscale0 -j MARK --set-xmark 0x40000/0xff0000
+-A ts-forward -m mark --mark 0x40000/0xff0000 -j ACCEPT
+-A ts-forward -o tailscale0 -j ACCEPT
 -A ts-input -i tailscale0 -j ACCEPT
 EOF
   cat > "${dir}/nat.rules" <<'EOF'
@@ -328,8 +432,9 @@ EOF
 -N DOCKER
 -N ts-postrouting
 -A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
--A OUTPUT -m addrtype --dst-type LOCAL -j DOCKER
+-A OUTPUT ! -d ::1/128 -m addrtype --dst-type LOCAL -j DOCKER
 -A POSTROUTING -j ts-postrouting
+-A ts-postrouting -m mark --mark 0x40000/0xff0000 -j MASQUERADE
 EOF
 }
 
@@ -364,12 +469,16 @@ case_fresh_partial_dockerd() {
   DOCKERD_ENABLE_ATTEMPTED="yes"
   DOCKERD_START_ATTEMPTED="yes"
   DID_DAEMON_RELOAD="yes"
+  PRE_IPT4_HAS_DOCKER_CHAINS="yes"
+  PRE_IPT6_HAS_DOCKER_CHAINS="yes"
   (exit 1) || rollback 2>"${STDERR_LOG}" || true
 
   local got
   got="$(tr '\n' '|' < "${MOCK_LOG}")"
   assert_eq "c2 reverse order" "$got" \
     "systemctl stop encrypt-platform-dockerd.service|systemctl disable encrypt-platform-dockerd.service|systemctl stop encrypt-platform-containerd.service|systemctl disable encrypt-platform-containerd.service|systemctl daemon-reload|"
+  assert_file_contains "c2 skips v4" "${STDERR_LOG}" "Skipping ipv4 firewall cleanup"
+  assert_file_contains "c2 skips v6" "${STDERR_LOG}" "Skipping ipv6 firewall cleanup"
   assert_file_contains "c2 clean msg" "${STDERR_LOG}" "Rollback complete."
 }
 
@@ -422,6 +531,8 @@ case_upgrade_mixed_state() {
   PRE_CTD_ENABLED="yes"
   PRE_DOCKERD_ACTIVE="no"
   PRE_DOCKERD_ENABLED="no"
+  PRE_IPT4_HAS_DOCKER_CHAINS="yes"
+  PRE_IPT6_HAS_DOCKER_CHAINS="unknown"
   BACKUP_DIR="${bk}"
   BACKUP_COPIES=("${bk}/ctd.service::${d}/ctd.service" "${bk}/dockerd.service::${d}/dockerd.service")
   CTD_UNIT_REPLACED="yes"
@@ -512,123 +623,239 @@ case_build_create_failure() {
   assert_file_contains "c9 cleanup attempted" "${MOCK_DOCKER_LOG}" "buildx rm --force encp-rtbuild-"
 }
 
-# Case 10: Guarded IPv4 & IPv6 cleanup removes ONLY exact jumps & empty Docker chains; Tailscale untouched.
-case_fw_cleanup_happy_v4_v6() {
-  write_empty_docker_and_ts_v4 "${IPT4_FIXTURE_DIR}"
-  write_empty_docker_and_ts_v6 "${IPT6_FIXTURE_DIR}"
+# Case 10: Transient buildx rm failure retains TEMP_BUILDER_NAME and rollback retries BEFORE stopping dockerd.
+case_build_rm_failure_retried_in_rollback() {
+  printf 'FAIL_DOCKER_MATCH="buildx build"\nFAIL_DOCKER_EXIT=42\nFAIL_DOCKER_RM_ONCE=1\nFAIL_DOCKER_RM_EXIT=9\n' > "${CASE_DIR}/docker.fault"
+  DOCKERD_START_ATTEMPTED="yes"
+  DOCKERD_ENABLE_ATTEMPTED="yes"
+  PRE_DOCKERD_ACTIVE="no"
+  PRE_DOCKERD_ENABLED="no"
+  PRE_IPT4_HAS_DOCKER_CHAINS="yes"
+  PRE_IPT6_HAS_DOCKER_CHAINS="yes"
+  DID_DAEMON_RELOAD="yes"
+
+  local rc=0
+  build_runtime_image >/dev/null 2>"${STDERR_LOG}" || rc=$?
+  assert_eq "c10 preserved build exit" "$rc" "42"
+  [[ -n "${TEMP_BUILDER_NAME}" ]] || { echo "FAIL [c10]: TEMP_BUILDER_NAME was cleared despite failed rm" >&2; exit 1; }
+  assert_file_contains "c10 logged retry msg" "${STDERR_LOG}" "retaining state for retry"
+
+  (exit "${rc}") || rollback 2>>"${STDERR_LOG}" || true
+  assert_eq "c10 cleared after rollback retry" "${TEMP_BUILDER_NAME}" ""
+  local rm_count
+  rm_count="$(grep -c "buildx rm --force encp-rtbuild-" "${MOCK_DOCKER_LOG}")"
+  assert_eq "c10 retried exactly once" "$rm_count" "2"
+  assert_file_contains "c10 dockerd stopped" "${MOCK_LOG}" "systemctl stop encrypt-platform-dockerd.service"
+  assert_file_contains "c10 clean rollback" "${STDERR_LOG}" "Rollback complete."
+}
+
+# Case 11: Realistic Docker 29 IPv4 & IPv6 topology (with internal DOCKER-FORWARD refs) + NAT jumps.
+# Verifies exact deletion order and byte-for-byte Tailscale preservation.
+case_fw_cleanup_docker29_v4_v6() {
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  write_docker29_and_ts_v6 "${IPT6_FIXTURE_DIR}"
+
+  local ts4_before ts6_before ts4_after ts6_after
+  ts4_before="$(extract_ts_lines "${IPT4_FIXTURE_DIR}")"
+  ts6_before="$(extract_ts_lines "${IPT6_FIXTURE_DIR}")"
 
   cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>"${STDERR_LOG}"
   cleanup_docker_firewall_family ipv6 "${IP6TABLES_BIN}" "no" 2>>"${STDERR_LOG}"
 
-  for log in "${MOCK_IPT4_LOG}" "${MOCK_IPT6_LOG}"; do
-    assert_file_contains "c10 delete FORWARD DOCKER-USER" "${log}" "-t filter -D FORWARD -j DOCKER-USER"
-    assert_file_contains "c10 delete FORWARD DOCKER-FORWARD" "${log}" "-t filter -D FORWARD -j DOCKER-FORWARD"
-    assert_file_contains "c10 delete empty DOCKER" "${log}" "-t filter -X DOCKER"
-    assert_file_contains "c10 delete empty DOCKER-BRIDGE" "${log}" "-t filter -X DOCKER-BRIDGE"
-    assert_file_contains "c10 delete empty DOCKER-CT" "${log}" "-t filter -X DOCKER-CT"
-    assert_file_contains "c10 delete empty DOCKER-FORWARD" "${log}" "-t filter -X DOCKER-FORWARD"
-    assert_file_contains "c10 delete empty DOCKER-INTERNAL" "${log}" "-t filter -X DOCKER-INTERNAL"
-    assert_file_contains "c10 delete empty DOCKER-USER" "${log}" "-t filter -X DOCKER-USER"
-    assert_file_contains "c10 delete nat PREROUTING DOCKER" "${log}" "-t nat -D PREROUTING -m addrtype --dst-type LOCAL -j DOCKER"
-    assert_file_contains "c10 delete nat empty DOCKER" "${log}" "-t nat -X DOCKER"
-    assert_file_not_contains "c10 never flush" "${log}" " -F"
-    assert_file_not_contains "c10 never touch ts-input" "${log}" "ts-input"
-    assert_file_not_contains "c10 never touch ts-forward" "${log}" "ts-forward"
-    assert_file_not_contains "c10 never touch ts-postrouting" "${log}" "ts-postrouting"
+  ts4_after="$(extract_ts_lines "${IPT4_FIXTURE_DIR}")"
+  ts6_after="$(extract_ts_lines "${IPT6_FIXTURE_DIR}")"
+  assert_eq "c11 v4 Tailscale byte-for-byte" "${ts4_after}" "${ts4_before}"
+  assert_eq "c11 v6 Tailscale byte-for-byte" "${ts6_after}" "${ts6_before}"
+
+  # Verify no Docker chains or references remain in either fixture.
+  for dir in "${IPT4_FIXTURE_DIR}" "${IPT6_FIXTURE_DIR}"; do
+    assert_file_not_contains "c11 no DOCKER in filter" "${dir}/filter.rules" "DOCKER"
+    assert_file_not_contains "c11 no DOCKER in nat" "${dir}/nat.rules" "DOCKER"
   done
-  assert_file_contains "c10 v4 nat OUTPUT" "${MOCK_IPT4_LOG}" "-t nat -D OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j DOCKER"
-  assert_file_contains "c10 v6 nat OUTPUT" "${MOCK_IPT6_LOG}" "-t nat -D OUTPUT -m addrtype --dst-type LOCAL -j DOCKER"
-}
 
-# Case 11: Refuses firewall cleanup when isolated dockerd or host docker.service is active.
-case_fw_refuses_when_daemon_active() {
-  write_empty_docker_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  # Verify exact external -> internal -> dependency-safe chain deletion order.
+  local expected_filter_seq
+  expected_filter_seq="-t filter -D FORWARD -j DOCKER-USER|-t filter -D FORWARD -j DOCKER-FORWARD|-t filter -D DOCKER-FORWARD -j DOCKER-CT|-t filter -D DOCKER-FORWARD -j DOCKER-INTERNAL|-t filter -D DOCKER-FORWARD -j DOCKER-BRIDGE|-t filter -X DOCKER-USER|-t filter -X DOCKER-BRIDGE|-t filter -X DOCKER-INTERNAL|-t filter -X DOCKER-CT|-t filter -X DOCKER-FORWARD|-t filter -X DOCKER"
 
-  export ACTIVE_UNITS="encrypt-platform-dockerd.service"
-  local rc1=0
-  cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>"${STDERR_LOG}" || rc1=$?
-  assert_eq "c11 refuses isolated active" "$rc1" "1"
-  assert_file_not_contains "c11 no mutation isolated" "${MOCK_IPT4_LOG}" " -D "
-  assert_file_not_contains "c11 no chain delete isolated" "${MOCK_IPT4_LOG}" " -X "
+  local got4 got6
+  got4="$(grep -E ' -D | -X ' "${MOCK_IPT4_LOG}" | sed 's/^iptables-nft -w 5 //' | tr '\n' '|' | sed 's/|$//')"
+  got6="$(grep -E ' -D | -X ' "${MOCK_IPT6_LOG}" | sed 's/^ip6tables-nft -w 5 //' | tr '\n' '|' | sed 's/|$//')"
 
-  export ACTIVE_UNITS="docker.service"
-  local rc2=0
-  cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>>"${STDERR_LOG}" || rc2=$?
-  assert_eq "c11 refuses host active" "$rc2" "1"
-  assert_file_not_contains "c11 no mutation host" "${MOCK_IPT4_LOG}" " -D "
-}
+  assert_eq "c11 v4 exact order" "${got4}" \
+    "${expected_filter_seq}|-t nat -D PREROUTING -m addrtype --dst-type LOCAL -j DOCKER|-t nat -D OUTPUT ! -d 127.0.0.0/8 -m addrtype --dst-type LOCAL -j DOCKER|-t nat -X DOCKER"
+  assert_eq "c11 v6 exact order" "${got6}" \
+    "${expected_filter_seq}|-t nat -D PREROUTING -m addrtype --dst-type LOCAL -j DOCKER|-t nat -D OUTPUT ! -d ::1/128 -m addrtype --dst-type LOCAL -j DOCKER|-t nat -X DOCKER"
 
-# Case 12: Fails closed when a Docker chain is non-empty or has unexpected jump / POSTROUTING reference.
-case_fw_fails_closed_unexpected() {
-  cat > "${IPT4_FIXTURE_DIR}/filter.rules" <<'EOF'
--N DOCKER-USER
--N DOCKER-FORWARD
--N ts-forward
--A FORWARD -j ts-forward
--A FORWARD -j DOCKER-USER
--A FORWARD -o br-abc123 -j DOCKER-FORWARD
--A DOCKER-USER -s 10.0.0.1/32 -j DROP
-EOF
-  cat > "${IPT4_FIXTURE_DIR}/nat.rules" <<'EOF'
+  for log in "${MOCK_IPT4_LOG}" "${MOCK_IPT6_LOG}"; do
+    assert_file_not_contains "c11 never flush" "${log}" " -F"
+    assert_file_not_contains "c11 never touch ts-input" "${log}" "ts-input"
+    assert_file_not_contains "c11 never touch ts-forward" "${log}" "ts-forward"
+    assert_file_not_contains "c11 never touch ts-postrouting" "${log}" "ts-postrouting"
+  done
+
+  # Verify alternative IPv6 OUTPUT form (without ! -d ::1/128) is also handled cleanly.
+  cat > "${IPT6_FIXTURE_DIR}/nat.rules" <<'EOF'
 -N DOCKER
 -N ts-postrouting
--A POSTROUTING -s 10.244.0.0/24 -j DOCKER
+-A PREROUTING -m addrtype --dst-type LOCAL -j DOCKER
+-A OUTPUT -m addrtype --dst-type LOCAL -j DOCKER
 -A POSTROUTING -j ts-postrouting
 EOF
+  cleanup_docker_firewall_family ipv6 "${IP6TABLES_BIN}" "no" 2>>"${STDERR_LOG}"
+  assert_file_not_contains "c11 v6 alt OUTPUT removed" "${IPT6_FIXTURE_DIR}/nat.rules" "DOCKER"
+}
+
+# Case 12: Refuses cleanup when isolated dockerd, host docker.service, host docker.socket is active,
+# OR when unit state is transitioning/unknown/unreachable.
+case_fw_refuses_when_daemon_or_socket_active_or_unknown() {
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  local rc
+
+  for unit in "encrypt-platform-dockerd.service" "docker.service" "docker.socket"; do
+    rc=0
+    ACTIVE_UNITS="${unit}" cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>>"${STDERR_LOG}" || rc=$?
+    assert_eq "c12 refuses active ${unit}" "$rc" "1"
+    assert_file_contains "c12 mentions ${unit}" "${STDERR_LOG}" "${unit} is active"
+  done
+
+  rc=0
+  ACTIVATING_UNITS="docker.service" cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>>"${STDERR_LOG}" || rc=$?
+  assert_eq "c12 refuses activating docker.service" "$rc" "1"
+  assert_file_contains "c12 mentions activating" "${STDERR_LOG}" "could not be verified as inactive"
+
+  rc=0
+  UNKNOWN_STATE_UNITS="docker.socket" cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>>"${STDERR_LOG}" || rc=$?
+  assert_eq "c12 refuses unknown docker.socket" "$rc" "1"
+  assert_file_contains "c12 mentions unknown socket" "${STDERR_LOG}" "docker.socket state could not be verified as inactive"
+
+  assert_file_not_contains "c12 zero -D" "${MOCK_IPT4_LOG}" " -D "
+  assert_file_not_contains "c12 zero -X" "${MOCK_IPT4_LOG}" " -X "
+}
+
+# Case 13: Fails closed on unexpected rule inside Docker chains (DOCKER-USER, DOCKER-FORWARD, nat DOCKER).
+case_fw_fails_closed_unexpected_in_docker_chain() {
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  echo "-A DOCKER-USER -s 10.0.0.1/32 -j DROP" >> "${IPT4_FIXTURE_DIR}/filter.rules"
+  echo "-A DOCKER-FORWARD -o br-deadbeef -j ACCEPT" >> "${IPT4_FIXTURE_DIR}/filter.rules"
+  echo "-A DOCKER -i br-deadbeef -j RETURN" >> "${IPT4_FIXTURE_DIR}/nat.rules"
 
   local rc=0
   cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>"${STDERR_LOG}" || rc=$?
-  assert_eq "c12 fails closed" "$rc" "1"
-  assert_file_not_contains "c12 no -D" "${MOCK_IPT4_LOG}" " -D "
-  assert_file_not_contains "c12 no -X" "${MOCK_IPT4_LOG}" " -X "
-  assert_file_contains "c12 reports non-empty" "${STDERR_LOG}" "non-empty chain DOCKER-USER"
-  assert_file_contains "c12 reports unexpected forward" "${STDERR_LOG}" "unexpected Docker reference in FORWARD"
-  assert_file_contains "c12 reports unexpected postrouting" "${STDERR_LOG}" "unexpected Docker reference in POSTROUTING"
+  assert_eq "c13 fails closed" "$rc" "1"
+  assert_file_not_contains "c13 zero -D" "${MOCK_IPT4_LOG}" " -D "
+  assert_file_not_contains "c13 zero -X" "${MOCK_IPT4_LOG}" " -X "
+  assert_file_contains "c13 reports DOCKER-USER" "${STDERR_LOG}" "unexpected rule in Docker chain DOCKER-USER"
+  assert_file_contains "c13 reports DOCKER-FORWARD" "${STDERR_LOG}" "unexpected rule in Docker chain DOCKER-FORWARD"
+  assert_file_contains "c13 reports nat DOCKER" "${STDERR_LOG}" "unexpected rule in Docker chain DOCKER"
 }
 
-# Case 13: IPv4 fails closed while IPv6 cleans up independently.
+# Case 14: Fails closed on unexpected reference from a non-Docker chain.
+case_fw_fails_closed_unexpected_external_ref() {
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  echo "-A FORWARD -o br-abc123 -j DOCKER-FORWARD" >> "${IPT4_FIXTURE_DIR}/filter.rules"
+  echo "-A POSTROUTING -s 10.244.0.0/24 -j DOCKER" >> "${IPT4_FIXTURE_DIR}/nat.rules"
+
+  local rc=0
+  cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>"${STDERR_LOG}" || rc=$?
+  assert_eq "c14 fails closed" "$rc" "1"
+  assert_file_not_contains "c14 zero -D" "${MOCK_IPT4_LOG}" " -D "
+  assert_file_not_contains "c14 zero -X" "${MOCK_IPT4_LOG}" " -X "
+  assert_file_contains "c14 reports FORWARD" "${STDERR_LOG}" "unexpected Docker reference in FORWARD"
+  assert_file_contains "c14 reports POSTROUTING" "${STDERR_LOG}" "unexpected Docker reference in POSTROUTING"
+}
+
+# Case 15: Fails closed on Tailscale-adjacent Docker references.
+case_fw_fails_closed_tailscale_adjacent() {
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  local ts_before ts_after
+  echo "-A ts-forward -j DOCKER-USER" >> "${IPT4_FIXTURE_DIR}/filter.rules"
+  ts_before="$(extract_ts_lines "${IPT4_FIXTURE_DIR}")"
+
+  local rc=0
+  cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>"${STDERR_LOG}" || rc=$?
+  assert_eq "c15 fails closed" "$rc" "1"
+  assert_file_not_contains "c15 zero -D" "${MOCK_IPT4_LOG}" " -D "
+  assert_file_not_contains "c15 zero -X" "${MOCK_IPT4_LOG}" " -X "
+  assert_file_contains "c15 reports ts adjacent" "${STDERR_LOG}" "Tailscale-adjacent Docker reference preserved"
+  ts_after="$(extract_ts_lines "${IPT4_FIXTURE_DIR}")"
+  assert_eq "c15 Tailscale untouched" "${ts_after}" "${ts_before}"
+}
+
+# Case 16: Cross-table atomic refusal — clean filter + bad nat => ZERO mutations in filter either.
+case_fw_cross_table_atomic_refusal() {
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  echo "-A POSTROUTING -s 10.244.0.0/24 -j DOCKER" >> "${IPT4_FIXTURE_DIR}/nat.rules"
+
+  local rc=0
+  cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>"${STDERR_LOG}" || rc=$?
+  assert_eq "c16 refuses family" "$rc" "1"
+  assert_file_not_contains "c16 zero -D anywhere" "${MOCK_IPT4_LOG}" " -D "
+  assert_file_not_contains "c16 zero -X anywhere" "${MOCK_IPT4_LOG}" " -X "
+  assert_file_contains "c16 filter still intact" "${IPT4_FIXTURE_DIR}/filter.rules" "-A DOCKER-FORWARD -j DOCKER-CT"
+}
+
+# Case 17: IPv4 fails closed while IPv6 cleans up independently.
 case_fw_independent_v4_v6() {
-  cat > "${IPT4_FIXTURE_DIR}/filter.rules" <<'EOF'
--N DOCKER-USER
--A DOCKER-USER -j RETURN
-EOF
-  write_empty_docker_and_ts_v6 "${IPT6_FIXTURE_DIR}"
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  echo "-A DOCKER-USER -j RETURN" >> "${IPT4_FIXTURE_DIR}/filter.rules"
+  write_docker29_and_ts_v6 "${IPT6_FIXTURE_DIR}"
+  local ts6_before ts6_after
+  ts6_before="$(extract_ts_lines "${IPT6_FIXTURE_DIR}")"
 
   local rc4=0 rc6=0
   cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "no" 2>"${STDERR_LOG}" || rc4=$?
   cleanup_docker_firewall_family ipv6 "${IP6TABLES_BIN}" "no" 2>>"${STDERR_LOG}" || rc6=$?
-  assert_eq "c13 v4 refused" "$rc4" "1"
-  assert_eq "c13 v6 cleaned" "$rc6" "0"
-  assert_file_not_contains "c13 v4 untouched" "${MOCK_IPT4_LOG}" " -X "
-  assert_file_contains "c13 v6 cleaned DOCKER" "${MOCK_IPT6_LOG}" "-t filter -X DOCKER"
+  assert_eq "c17 v4 refused" "$rc4" "1"
+  assert_eq "c17 v6 cleaned" "$rc6" "0"
+  assert_file_not_contains "c17 v4 untouched" "${MOCK_IPT4_LOG}" " -X "
+  assert_file_not_contains "c17 v6 DOCKER gone" "${IPT6_FIXTURE_DIR}/filter.rules" "DOCKER"
+  ts6_after="$(extract_ts_lines "${IPT6_FIXTURE_DIR}")"
+  assert_eq "c17 v6 Tailscale untouched" "${ts6_after}" "${ts6_before}"
 }
 
-# Case 14: Preserves pre-existing Docker firewall state (pre_state=yes).
-case_fw_preserves_preexisting() {
-  write_empty_docker_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+# Case 18: Preserves pre-existing (yes) AND unknown pre-install snapshots.
+case_fw_preserves_preexisting_and_unknown() {
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
   cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "yes" 2>"${STDERR_LOG}"
-  assert_eq "c14 zero iptables calls" "$(wc -l < "${MOCK_IPT4_LOG}")" "0"
-  assert_file_contains "c14 explains skip" "${STDERR_LOG}" "preserving pre-existing/unknown state"
+  assert_eq "c18 zero calls on yes" "$(wc -l < "${MOCK_IPT4_LOG}")" "0"
+  assert_file_contains "c18 explains yes skip" "${STDERR_LOG}" "pre-start Docker chain state was 'yes'"
+
+  cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "unknown" 2>>"${STDERR_LOG}"
+  assert_eq "c18 zero calls on unknown" "$(wc -l < "${MOCK_IPT4_LOG}")" "0"
+  assert_file_contains "c18 explains unknown skip" "${STDERR_LOG}" "pre-start Docker chain state was 'unknown'"
 }
 
-# Case 15: Snapshot detects no / yes / unknown cleanly.
+# Case 19: Snapshot detects no / yes / unknown cleanly (including Docker 29 topology & errors).
 case_fw_snapshot() {
   cat > "${IPT4_FIXTURE_DIR}/filter.rules" <<'EOF'
 -N ts-input
 -A INPUT -j ts-input
 EOF
-  assert_eq "c15 snapshot clean with ts" "$(snapshot_docker_firewall_family ipv4 "${IPTABLES_BIN}")" "no"
+  assert_eq "c19 snapshot clean with ts" "$(snapshot_docker_firewall_family ipv4 "${IPTABLES_BIN}")" "no"
 
-  write_empty_docker_and_ts_v4 "${IPT4_FIXTURE_DIR}"
-  assert_eq "c15 snapshot detects docker" "$(snapshot_docker_firewall_family ipv4 "${IPTABLES_BIN}")" "yes"
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  assert_eq "c19 snapshot detects docker29" "$(snapshot_docker_firewall_family ipv4 "${IPTABLES_BIN}")" "yes"
 
-  assert_eq "c15 snapshot missing bin" "$(snapshot_docker_firewall_family ipv4 "/nonexistent/iptables")" "unknown"
+  rm -f "${IPT4_FIXTURE_DIR}/filter.rules"
+  echo "permission denied" > "${IPT4_FIXTURE_DIR}/filter.err"
+  assert_eq "c19 snapshot error returns unknown" "$(snapshot_docker_firewall_family ipv4 "${IPTABLES_BIN}")" "unknown"
+
+  rm -f "${IPT4_FIXTURE_DIR}/filter.err"
+  echo '-A FORWARD -m comment --comment "unclosed' > "${IPT4_FIXTURE_DIR}/filter.rules"
+  assert_eq "c19 snapshot malformed returns unknown" "$(snapshot_docker_firewall_family ipv4 "${IPTABLES_BIN}")" "unknown"
+
+  assert_eq "c19 snapshot missing bin" "$(snapshot_docker_firewall_family ipv4 "/nonexistent/iptables")" "unknown"
 }
 
-# Case 16: Rollback cleans leftover TEMP_BUILDER_NAME before stopping dockerd and runs guarded fw cleanup.
-case_rollback_builder_then_stop_then_fw() {
-  write_empty_docker_and_ts_v4 "${IPT4_FIXTURE_DIR}"
-  write_empty_docker_and_ts_v6 "${IPT6_FIXTURE_DIR}"
+# Case 20: Full rollback with Docker 29 IPv4 & IPv6 topology removes builder BEFORE stopping dockerd,
+# runs guarded IPv4+IPv6 cleanup leaving Tailscale byte-for-byte intact, and is idempotent.
+case_rollback_builder_then_stop_then_fw_idempotent() {
+  write_docker29_and_ts_v4 "${IPT4_FIXTURE_DIR}"
+  write_docker29_and_ts_v6 "${IPT6_FIXTURE_DIR}"
+  local ts4_before ts6_before
+  ts4_before="$(extract_ts_lines "${IPT4_FIXTURE_DIR}")"
+  ts6_before="$(extract_ts_lines "${IPT6_FIXTURE_DIR}")"
+
   TEMP_BUILDER_NAME="encp-rtbuild-test-1"
   PRE_DOCKERD_ACTIVE="no"
   PRE_DOCKERD_ENABLED="no"
@@ -640,21 +867,26 @@ case_rollback_builder_then_stop_then_fw() {
 
   (exit 1) || rollback 2>"${STDERR_LOG}" || true
 
-  assert_file_contains "c16 builder removed" "${MOCK_DOCKER_LOG}" "buildx rm --force encp-rtbuild-test-1"
-  assert_file_contains "c16 dockerd stopped" "${MOCK_LOG}" "systemctl stop encrypt-platform-dockerd.service"
-  assert_file_contains "c16 v4 empty chain deleted" "${MOCK_IPT4_LOG}" "-t filter -X DOCKER"
-  assert_file_contains "c16 v6 empty chain deleted" "${MOCK_IPT6_LOG}" "-t filter -X DOCKER"
-  assert_file_contains "c16 clean msg" "${STDERR_LOG}" "Rollback complete."
+  assert_file_contains "c20 builder removed" "${MOCK_DOCKER_LOG}" "buildx rm --force encp-rtbuild-test-1"
+  assert_file_contains "c20 dockerd stopped" "${MOCK_LOG}" "systemctl stop encrypt-platform-dockerd.service"
+  assert_file_contains "c20 checked docker.socket" "${MOCK_LOG}" "systemctl is-active docker.socket"
+  assert_file_not_contains "c20 v4 DOCKER gone" "${IPT4_FIXTURE_DIR}/filter.rules" "DOCKER"
+  assert_file_not_contains "c20 v6 DOCKER gone" "${IPT6_FIXTURE_DIR}/filter.rules" "DOCKER"
+  assert_eq "c20 v4 Tailscale untouched" "$(extract_ts_lines "${IPT4_FIXTURE_DIR}")" "${ts4_before}"
+  assert_eq "c20 v6 Tailscale untouched" "$(extract_ts_lines "${IPT6_FIXTURE_DIR}")" "${ts6_before}"
+  assert_file_contains "c20 clean msg" "${STDERR_LOG}" "Rollback complete."
 
   # Second call is a complete no-op (idempotent).
-  local d1 s1 i1
+  local d1 s1 i4 i6
   d1="$(wc -l < "${MOCK_DOCKER_LOG}")"
   s1="$(wc -l < "${MOCK_LOG}")"
-  i1="$(wc -l < "${MOCK_IPT4_LOG}")"
+  i4="$(wc -l < "${MOCK_IPT4_LOG}")"
+  i6="$(wc -l < "${MOCK_IPT6_LOG}")"
   (exit 1) || rollback 2>>"${STDERR_LOG}" || true
-  assert_eq "c16 idempotent docker" "$(wc -l < "${MOCK_DOCKER_LOG}")" "$d1"
-  assert_eq "c16 idempotent systemctl" "$(wc -l < "${MOCK_LOG}")" "$s1"
-  assert_eq "c16 idempotent ipt4" "$(wc -l < "${MOCK_IPT4_LOG}")" "$i1"
+  assert_eq "c20 idempotent docker" "$(wc -l < "${MOCK_DOCKER_LOG}")" "$d1"
+  assert_eq "c20 idempotent systemctl" "$(wc -l < "${MOCK_LOG}")" "$s1"
+  assert_eq "c20 idempotent ipt4" "$(wc -l < "${MOCK_IPT4_LOG}")" "$i4"
+  assert_eq "c20 idempotent ipt6" "$(wc -l < "${MOCK_IPT6_LOG}")" "$i6"
 }
 
 run_case fresh_partial_ctd case_fresh_partial_ctd
@@ -666,12 +898,16 @@ run_case idempotent case_idempotent
 run_case build_success case_build_success
 run_case build_failure_preserves_exit case_build_failure_preserves_exit
 run_case build_create_failure case_build_create_failure
-run_case fw_cleanup_happy_v4_v6 case_fw_cleanup_happy_v4_v6
-run_case fw_refuses_when_daemon_active case_fw_refuses_when_daemon_active
-run_case fw_fails_closed_unexpected case_fw_fails_closed_unexpected
+run_case build_rm_failure_retried_in_rollback case_build_rm_failure_retried_in_rollback
+run_case fw_cleanup_docker29_v4_v6 case_fw_cleanup_docker29_v4_v6
+run_case fw_refuses_when_daemon_or_socket_active_or_unknown case_fw_refuses_when_daemon_or_socket_active_or_unknown
+run_case fw_fails_closed_unexpected_in_docker_chain case_fw_fails_closed_unexpected_in_docker_chain
+run_case fw_fails_closed_unexpected_external_ref case_fw_fails_closed_unexpected_external_ref
+run_case fw_fails_closed_tailscale_adjacent case_fw_fails_closed_tailscale_adjacent
+run_case fw_cross_table_atomic_refusal case_fw_cross_table_atomic_refusal
 run_case fw_independent_v4_v6 case_fw_independent_v4_v6
-run_case fw_preserves_preexisting case_fw_preserves_preexisting
+run_case fw_preserves_preexisting_and_unknown case_fw_preserves_preexisting_and_unknown
 run_case fw_snapshot case_fw_snapshot
-run_case rollback_builder_then_stop_then_fw case_rollback_builder_then_stop_then_fw
+run_case rollback_builder_then_stop_then_fw_idempotent case_rollback_builder_then_stop_then_fw_idempotent
 
-echo "ALL 16 INSTALLER HARNESS SCENARIOS PASSED."
+echo "ALL 20 INSTALLER HARNESS SCENARIOS PASSED."

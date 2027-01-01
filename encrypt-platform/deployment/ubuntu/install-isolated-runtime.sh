@@ -15,9 +15,11 @@
 # - Note: Encrypt Platform does not directly edit firewall rules or touch Tailscale.
 #   Docker bridge networking may create host firewall/NAT rules when the isolated daemon
 #   starts or creates Compose networks. On rollback of a daemon started by THIS run,
-#   cleanup removes only verified-empty Docker-owned chains and exact allowlisted jumps
-#   created after the pre-start snapshot, independently for IPv4 and IPv6, and fails
-#   closed if any unexpected rule or reference exists.
+#   cleanup removes only verified allowlisted Docker-owned chains and exact expected
+#   external/internal references created after a known-absent pre-start snapshot,
+#   independently for IPv4 and IPv6, only while isolated dockerd and host
+#   docker.service/docker.socket are verified inactive, and fails closed if any
+#   unexpected rule or reference exists.
 set -euo pipefail
 
 MODE="print"
@@ -285,12 +287,15 @@ cleanup_temp_builder() {
   if [[ -z "${name}" ]]; then
     return 0
   fi
-  TEMP_BUILDER_NAME=""
+  local rm_rc=0
   echo "Removing temporary Buildx builder: ${name}" >&2
-  if ! run_isolated_docker buildx rm --force "${name}"; then
-    echo "error: failed to remove temporary Buildx builder '${name}' (inspect manually via DOCKER_HOST=unix://${DOCKER_SOCK} DOCKER_CONFIG=${DOCKER_CFG} docker buildx ls)" >&2
-    return 1
+  run_isolated_docker buildx rm --force "${name}" || rm_rc=$?
+  if (( rm_rc != 0 )); then
+    # Retain TEMP_BUILDER_NAME so rollback can retry cleanup before stopping dockerd.
+    echo "error: failed to remove temporary Buildx builder '${name}' (exit ${rm_rc}); retaining state for retry. Inspect manually via: DOCKER_HOST=unix://${DOCKER_SOCK} DOCKER_CONFIG=${DOCKER_CFG} docker --host unix://${DOCKER_SOCK} buildx ls" >&2
+    return "${rm_rc}"
   fi
+  TEMP_BUILDER_NAME=""
   return 0
 }
 
@@ -340,16 +345,45 @@ build_runtime_image() {
   return 0
 }
 
-# Read-only check returning "no" (no known Docker chains), "yes" (at least one exists),
-# or "unknown" (binary missing or inspection failed) for a single firewall family.
+# Fail-closed check requiring a systemd unit to be verifiably inactive or failed.
+# Refuses cleanup if the unit is active, transitioning, unreachable, or unknown.
+require_unit_inactive() {
+  local unit="$1"
+  local context="$2"
+  if [[ -z "${SYSTEMCTL_BIN:-}" || ! -x "${SYSTEMCTL_BIN}" ]]; then
+    echo "error: refusing ${context} because systemctl binary is unavailable; cannot verify ${unit} is inactive." >&2
+    return 1
+  fi
+  local state=""
+  local rc=0
+  state="$("${SYSTEMCTL_BIN}" is-active "${unit}" 2>&1)" || rc=$?
+  state="$(printf '%s' "${state}" | tr -d '[:space:]')"
+  if (( rc == 0 )); then
+    echo "error: refusing ${context} because ${unit} is active (state=${state:-active})." >&2
+    return 1
+  fi
+  if (( rc == 3 || rc == 4 )) && [[ "${state}" == "inactive" || "${state}" == "failed" ]]; then
+    return 0
+  fi
+  echo "error: refusing ${context} because ${unit} state could not be verified as inactive (rc=${rc}, state=${state:-unknown})." >&2
+  return 1
+}
+
+# Read-only check returning "no" (no known Docker chains/references), "yes" (at least one exists),
+# or "unknown" (binary missing, inspection failed, or output unparseable) for a single firewall family.
 snapshot_docker_firewall_family() {
   local family="$1"
   local bin="$2"
+  if [[ "${family}" != "ipv4" && "${family}" != "ipv6" ]]; then
+    echo "unknown"
+    return 0
+  fi
   if [[ -z "${bin}" || ! -x "${bin}" ]]; then
     echo "unknown"
     return 0
   fi
   "${PYTHON3_BIN}" - "${family}" "${bin}" <<'PY'
+import shlex
 import subprocess
 import sys
 
@@ -369,11 +403,15 @@ table_chains = {
 }
 found = False
 for table, allowed in table_chains.items():
-    proc = subprocess.run(
-        [bin_path, "-w", "5", "-t", table, "-S"],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            [bin_path, "-w", "5", "-t", table, "-S"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        print("unknown")
+        sys.exit(0)
     if proc.returncode != 0:
         err = (proc.stderr or "").lower()
         if "does not exist" in err or "no such file" in err or "incompatible" in err:
@@ -381,10 +419,21 @@ for table, allowed in table_chains.items():
         print("unknown")
         sys.exit(0)
     for raw in proc.stdout.splitlines():
-        parts = raw.split()
-        if len(parts) >= 2 and parts[0] == "-N" and parts[1] in allowed:
+        line = " ".join(raw.split())
+        if not line:
+            continue
+        try:
+            parts = shlex.split(line)
+        except ValueError:
+            print("unknown")
+            sys.exit(0)
+        if not parts:
+            continue
+        if parts[0] == "-N" and len(parts) >= 2 and parts[1] in allowed:
             found = True
-        elif len(parts) >= 2 and parts[0] == "-A":
+        elif parts[0] == "-A" and len(parts) >= 2:
+            if parts[1] in allowed:
+                found = True
             for i in range(len(parts) - 1):
                 if parts[i] in ("-j", "-g") and parts[i + 1] in allowed:
                     found = True
@@ -392,13 +441,19 @@ print("yes" if found else "no")
 PY
 }
 
-# Guarded, fail-closed cleanup of empty Docker-owned chains and exact allowlisted jump rules
-# for a single firewall family (IPv4 or IPv6). Never flushes tables/chains and never touches ts-*.
+# Guarded, fail-closed cleanup of allowlisted Docker-owned chains and exact expected
+# external and internal references for a single firewall family (IPv4 or IPv6).
+# Validates ALL tables before any mutation, never flushes tables/chains, never uses raw nft,
+# and never touches Tailscale chains/rules.
 cleanup_docker_firewall_family() {
   local family="$1"
   local bin="$2"
   local pre_state="$3"
 
+  if [[ "${family}" != "ipv4" && "${family}" != "ipv6" ]]; then
+    echo "error: refusing firewall cleanup for unknown address family '${family}'." >&2
+    return 1
+  fi
   if [[ "${pre_state}" != "no" ]]; then
     echo "Skipping ${family} firewall cleanup (pre-start Docker chain state was '${pre_state}'; preserving pre-existing/unknown state)." >&2
     return 0
@@ -408,15 +463,11 @@ cleanup_docker_firewall_family() {
     return 1
   fi
 
-  # Hard precondition: neither the isolated Docker daemon nor host docker.service may be active.
-  if "${SYSTEMCTL_BIN}" is-active --quiet "${DOCKERD_UNIT_NAME}" 2>/dev/null; then
-    echo "error: refusing ${family} firewall cleanup because ${DOCKERD_UNIT_NAME} is still active." >&2
-    return 1
-  fi
-  if "${SYSTEMCTL_BIN}" is-active --quiet "docker.service" 2>/dev/null; then
-    echo "error: refusing ${family} firewall cleanup because host docker.service is active." >&2
-    return 1
-  fi
+  # Hard precondition: isolated dockerd, host docker.service, AND host docker.socket
+  # must all be verifiably inactive (fail closed on active, transitioning, or unknown state).
+  require_unit_inactive "${DOCKERD_UNIT_NAME}" "${family} firewall cleanup" || return 1
+  require_unit_inactive "docker.service" "${family} firewall cleanup" || return 1
+  require_unit_inactive "docker.socket" "${family} firewall cleanup" || return 1
 
   "${PYTHON3_BIN}" - "${family}" "${bin}" <<'PY'
 import shlex
@@ -425,21 +476,24 @@ import sys
 
 family, bin_path = sys.argv[1:3]
 
-table_chains = {
-    "filter": {
-        "DOCKER",
+# Explicit dependency-safe deletion order after removing exact external & internal jumps.
+# Primary Docker 29 filter chains come first; legacy isolation chains are included only as
+# empty-only fallbacks with zero allowed references.
+chain_delete_order = {
+    "filter": [
+        "DOCKER-USER",
         "DOCKER-BRIDGE",
+        "DOCKER-INTERNAL",
         "DOCKER-CT",
         "DOCKER-FORWARD",
-        "DOCKER-INTERNAL",
-        "DOCKER-USER",
+        "DOCKER",
         "DOCKER-ISOLATION-STAGE-1",
         "DOCKER-ISOLATION-STAGE-2",
-    },
-    "nat": {"DOCKER"},
+    ],
+    "nat": ["DOCKER"],
 }
 
-allowed_jumps = {
+allowed_external_jumps = {
     "filter": {
         "-A FORWARD -j DOCKER-USER",
         "-A FORWARD -j DOCKER-FORWARD",
@@ -454,33 +508,60 @@ allowed_jumps = {
     },
 }
 
-errors = 0
+# Only DOCKER-FORWARD in filter has allowlisted internal references (Docker 29 topology).
+# Every other Docker chain (including DOCKER-USER and nat DOCKER) must be strictly empty.
+allowed_internal_jumps = {
+    "filter": {
+        "-A DOCKER-FORWARD -j DOCKER-CT",
+        "-A DOCKER-FORWARD -j DOCKER-INTERNAL",
+        "-A DOCKER-FORWARD -j DOCKER-BRIDGE",
+    },
+    "nat": set(),
+}
 
-for table, docker_chains in table_chains.items():
-    proc = subprocess.run(
-        [bin_path, "-w", "5", "-t", table, "-S"],
-        capture_output=True,
-        text=True,
-    )
+# Phase 1: Read-only inspection and validation across ALL tables for this family.
+# If ANY table fails inspection or contains ANY unexpected rule/reference, abort with ZERO mutations.
+plans = []
+refused = False
+
+for table, ordered_chains in chain_delete_order.items():
+    docker_chains = set(ordered_chains)
+    try:
+        proc = subprocess.run(
+            [bin_path, "-w", "5", "-t", table, "-S"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as exc:
+        print(f"error: {family} {table} inspection failed ({bin_path}): {exc}", file=sys.stderr)
+        refused = True
+        continue
+
     if proc.returncode != 0:
         err = (proc.stderr or "").strip()
         low = err.lower()
         if "does not exist" in low or "no such file" in low or "incompatible" in low:
             continue
         print(f"error: {family} {table} inspection failed ({bin_path} -t {table} -S): {err}", file=sys.stderr)
-        errors += 1
+        refused = True
         continue
 
-    existing_chains = []
-    chain_rules = {}
-    jumps_to_remove = []
+    existing_chains = set()
+    external_jumps = []
+    internal_jumps = []
+    seen_external = set()
+    seen_internal = set()
     unexpected = []
 
     for raw in proc.stdout.splitlines():
         line = " ".join(raw.split())
         if not line:
             continue
-        parts = shlex.split(line)
+        try:
+            parts = shlex.split(line)
+        except ValueError as exc:
+            unexpected.append(f"unparseable rule line: {line} ({exc})")
+            continue
         if not parts:
             continue
         if parts[0] == "-N" and len(parts) >= 2:
@@ -488,35 +569,53 @@ for table, docker_chains in table_chains.items():
             if name.startswith("ts-"):
                 continue
             if name in docker_chains:
-                existing_chains.append(name)
-                chain_rules.setdefault(name, [])
+                existing_chains.add(name)
             continue
         if parts[0] != "-A" or len(parts) < 2:
             continue
 
         parent = parts[1]
-        # Never touch or consider deleting rules inside Tailscale chains.
         targets = []
         for i in range(len(parts) - 1):
             if parts[i] in ("-j", "-g"):
                 targets.append(parts[i + 1])
-        refs_docker = any(t in docker_chains for t in targets)
-        refs_ts = parent.startswith("ts-") or any(t.startswith("ts-") for t in targets)
 
-        if parent in docker_chains:
-            # Fail closed if any Docker-owned chain is non-empty.
-            chain_rules.setdefault(parent, []).append(line)
-            unexpected.append(f"non-empty chain {parent}: {line}")
+        in_docker_chain = parent in docker_chains
+        refs_docker_target = any(t in docker_chains for t in targets)
+        refs_ts = (
+            parent.startswith("ts-")
+            or any(t.startswith("ts-") for t in targets)
+            or any("tailscale" in p.lower() for p in parts)
+        )
+
+        # Completely ignore unrelated Tailscale rules that do not touch Docker chains.
+        if not in_docker_chain and not refs_docker_target:
             continue
 
-        if refs_docker:
-            if refs_ts:
-                unexpected.append(f"Tailscale-adjacent Docker reference preserved: {line}")
-                continue
-            if line in allowed_jumps[table]:
-                jumps_to_remove.append(parts)
+        if refs_ts:
+            unexpected.append(f"Tailscale-adjacent Docker reference preserved: {line}")
+            continue
+
+        if in_docker_chain:
+            if line in allowed_internal_jumps[table]:
+                if line in seen_internal:
+                    unexpected.append(f"duplicate internal Docker reference in {parent}: {line}")
+                else:
+                    seen_internal.add(line)
+                    internal_jumps.append(parts)
             else:
-                unexpected.append(f"unexpected Docker reference in {parent}: {line}")
+                unexpected.append(f"unexpected rule in Docker chain {parent}: {line}")
+            continue
+
+        # External rule (non-Docker parent chain) referencing a Docker-owned chain.
+        if line in allowed_external_jumps[table]:
+            if line in seen_external:
+                unexpected.append(f"duplicate external Docker reference in {parent}: {line}")
+            else:
+                seen_external.add(line)
+                external_jumps.append(parts)
+        else:
+            unexpected.append(f"unexpected Docker reference in {parent}: {line}")
 
     if unexpected:
         print(
@@ -525,25 +624,55 @@ for table, docker_chains in table_chains.items():
         )
         for item in unexpected:
             print(f"  - {item}", file=sys.stderr)
-        errors += 1
+        refused = True
         continue
 
-    if not existing_chains and not jumps_to_remove:
-        continue
+    chains_to_delete = [c for c in ordered_chains if c in existing_chains]
+    if external_jumps or internal_jumps or chains_to_delete:
+        plans.append((table, external_jumps, internal_jumps, chains_to_delete))
 
-    # Phase 2a: delete ONLY exact allowlisted jump rules (never -F).
-    for parts in jumps_to_remove:
-        del_args = [bin_path, "-w", "5", "-t", table, "-D"] + parts[1:]
-        dproc = subprocess.run(del_args, capture_output=True, text=True)
+if refused:
+    sys.exit(1)
+
+if not plans:
+    sys.exit(0)
+
+# Phase 2: Execute deletions strictly in order per table:
+#   2a. exact external references (-D)
+#   2b. exact internal Docker references (-D)
+#   2c. verified-empty allowlisted Docker chains in dependency-safe order (-X)
+# Never uses -F/--flush or raw nft commands.
+errors = 0
+for table, external_jumps, internal_jumps, chains_to_delete in plans:
+    table_failed = False
+
+    for parts in external_jumps:
+        dproc = subprocess.run([bin_path, "-w", "5", "-t", table, "-D"] + parts[1:], capture_output=True, text=True)
         if dproc.returncode != 0:
             print(
-                f"error: failed removing {family} {table} jump {' '.join(parts[1:])}: {(dproc.stderr or '').strip()}",
+                f"error: failed removing {family} {table} external jump {' '.join(parts[1:])}: {(dproc.stderr or '').strip()}",
                 file=sys.stderr,
             )
             errors += 1
+            table_failed = True
 
-    # Phase 2b: delete ONLY empty allowlisted Docker-owned chains (never -F).
-    for chain in existing_chains:
+    if table_failed:
+        continue
+
+    for parts in internal_jumps:
+        dproc = subprocess.run([bin_path, "-w", "5", "-t", table, "-D"] + parts[1:], capture_output=True, text=True)
+        if dproc.returncode != 0:
+            print(
+                f"error: failed removing {family} {table} internal jump {' '.join(parts[1:])}: {(dproc.stderr or '').strip()}",
+                file=sys.stderr,
+            )
+            errors += 1
+            table_failed = True
+
+    if table_failed:
+        continue
+
+    for chain in chains_to_delete:
         if chain.startswith("ts-"):
             continue
         xproc = subprocess.run([bin_path, "-w", "5", "-t", table, "-X", chain], capture_output=True, text=True)
@@ -686,7 +815,7 @@ rollback() {
   # Remove any temporary Buildx builder before stopping the isolated Docker daemon.
   if [[ -n "${TEMP_BUILDER_NAME:-}" ]]; then
     if ! cleanup_temp_builder; then
-      record_rb_err "failed to remove temporary Buildx builder"
+      record_rb_err "failed to remove temporary Buildx builder '${TEMP_BUILDER_NAME}'"
     fi
   fi
 
@@ -695,16 +824,13 @@ rollback() {
     if ! "${SYSTEMCTL_BIN}" stop "${DOCKERD_UNIT_NAME}"; then
       record_rb_err "failed to stop ${DOCKERD_UNIT_NAME}"
     else
-      # Guarded IPv4 & IPv6 cleanup of empty Docker-owned chains created by THIS run only.
-      if [[ "${PRE_IPT4_HAS_DOCKER_CHAINS:-unknown}" == "no" ]]; then
-        if ! cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "${PRE_IPT4_HAS_DOCKER_CHAINS}"; then
-          record_rb_err "IPv4 Docker firewall cleanup incomplete or refused (fail-closed)"
-        fi
+      # Guarded IPv4 & IPv6 cleanup of allowlisted Docker-owned chains/references created by THIS run only.
+      # Pre-state "yes" or "unknown" logs a skip message and preserves existing firewall state.
+      if ! cleanup_docker_firewall_family ipv4 "${IPTABLES_BIN}" "${PRE_IPT4_HAS_DOCKER_CHAINS:-unknown}"; then
+        record_rb_err "IPv4 Docker firewall cleanup incomplete or refused (fail-closed)"
       fi
-      if [[ "${PRE_IPT6_HAS_DOCKER_CHAINS:-unknown}" == "no" ]]; then
-        if ! cleanup_docker_firewall_family ipv6 "${IP6TABLES_BIN}" "${PRE_IPT6_HAS_DOCKER_CHAINS}"; then
-          record_rb_err "IPv6 Docker firewall cleanup incomplete or refused (fail-closed)"
-        fi
+      if ! cleanup_docker_firewall_family ipv6 "${IP6TABLES_BIN}" "${PRE_IPT6_HAS_DOCKER_CHAINS:-unknown}"; then
+        record_rb_err "IPv6 Docker firewall cleanup incomplete or refused (fail-closed)"
       fi
     fi
   fi
